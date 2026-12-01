@@ -627,11 +627,7 @@ static void computeIssPass() {
 
 // ================================================================== Regenradar (DWD ueber Bright Sky)
 #include "mbedtls/base64.h"
-#if __has_include("rom/miniz.h")
-#include "rom/miniz.h"
-#else
-#include "esp32s3/rom/miniz.h"
-#endif
+#include "miniz.h"          // zlib-Entpacker aus dem ESP32-ROM
 
 #define RAIN_MAX_FRAMES 25
 #define RAIN_MAX_SIDE   250
