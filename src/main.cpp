@@ -177,6 +177,8 @@ static SpiRamAllocator psAlloc;
 
 // ================================================================== OpenSky
 static String osToken;
+static String osLastErr;      // letzte Fehlermeldung des OpenSky-Logins (unter mtx)
+static bool osLoginFailed = false;
 static uint32_t osTokenExpMs = 0;
 static bool osHasClient() { return cfg.osId.length() > 0 && cfg.osSecret.length() > 0; }
 
@@ -202,13 +204,24 @@ static bool fetchToken() {
                 "&client_secret=" + urlEnc(cfg.osSecret.c_str());
   int code = http.POST(body);
   if (code != 200) {
+    String resp = code > 0 ? http.getString() : String();
     http.end();
-    if (code == 400 || code == 401)
-      setStatus(statusAir, "OpenSky: client_id/secret falsch (%d)", code);
-    else
-      setStatus(statusAir, "OpenSky-Login Fehler %d", code);
+    // Keycloak liefert {"error":"invalid_client","error_description":"..."}
+    String err, desc;
+    JsonDocument ed(&psAlloc);
+    if (!deserializeJson(ed, resp)) { err = ed["error"] | ""; desc = ed["error_description"] | ""; }
+    if (!err.length()) err = resp.substring(0, 60);
+    setStatus(statusAir, "OpenSky-Login %d: %s", code, err.c_str());
+    xSemaphoreTake(mtx, portMAX_DELAY);
+    osLastErr = "HTTP " + String(code) + " " + err + (desc.length() ? " - " + desc : String()) +
+                " | gesendete client_id: \"" + cfg.osId + "\" (" + String(cfg.osId.length()) +
+                " Zeichen), secret: " + String(cfg.osSecret.length()) + " Zeichen";
+    xSemaphoreGive(mtx);
     return false;
   }
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  osLastErr = "";
+  xSemaphoreGive(mtx);
   JsonDocument d(&psAlloc);
   DeserializationError e = deserializeJson(d, http.getString());
   http.end();
@@ -222,7 +235,7 @@ static bool fetchToken() {
 // Rueckgabe: 0 = ok, sonst Wartezeit in Sekunden bis zum naechsten Versuch
 static uint32_t pollOpenSky() {
   if (osHasClient() && (osToken.isEmpty() || (int32_t)(millis() - osTokenExpMs) > 0)) {
-    if (!fetchToken()) return 120;
+    osLoginFailed = !fetchToken();   // bei Fehler: anonym weitermachen
   }
   int rk = RANGES_KM[rangeIdx];
   float dLat = rk / KM_PER_DEG_LAT * 1.05f;
@@ -278,7 +291,8 @@ static uint32_t pollOpenSky() {
   memcpy(acNet, tmp, n * sizeof(Aircraft));
   acNetN = n;
   acFetchedAt = tRef;
-  statusAir[0] = 0;
+  if (osLoginFailed) strlcpy(statusAir, "OpenSky-Zugang abgelehnt - laeuft anonym", sizeof statusAir);
+  else statusAir[0] = 0;
   xSemaphoreGive(mtx);
   return 0;
 }
@@ -794,12 +808,33 @@ static void handleRoot() {
   h += "<label>Standort (Breite, Länge)</label><input name=pos required placeholder=\"48.13720, 11.57560\" value=\"" + pos + "\">";
   h += "<small>Google Maps: Rechtsklick auf dein Haus, dann oben auf die Zahlen tippen – sie sind dann kopiert.</small>";
   h += "<label>Höhe über Meer (m)</label><input name=alt type=number value=\"" + String(cfg.altM) + "\">";
-  h += "<label>OpenSky client_id</label><input name=osid autocapitalize=off value=\"" + esc(cfg.osId) + "\">";
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  String lastErr = osLastErr;
+  xSemaphoreGive(mtx);
+  if (lastErr.length())
+    h += "<p style='color:#ffb45c;margin-top:18px'>OpenSky hat den Zugang abgelehnt:<br><small style='color:#ffb45c'>" + esc(lastErr) + "</small></p>";
+  h += "<label>OpenSky: Inhalt der credentials.json</label><textarea name=creds rows=4 autocapitalize=off spellcheck=false "
+       "style='width:100%;box-sizing:border-box;padding:10px;font-size:14px;border-radius:6px;border:1px solid #385' "
+       "placeholder='{\"clientId\": \"...\", \"clientSecret\": \"...\"}'></textarea>";
+  h += "<small>Am einfachsten: die Datei öffnen, alles kopieren und hier einfügen. Oder die beiden Felder darunter einzeln ausfüllen.</small>";
+  h += "<label>OpenSky client_id</label><input name=osid autocapitalize=off autocorrect=off spellcheck=false value=\"" + esc(cfg.osId) + "\">";
   h += "<small>opensky-network.org → Account → API Client anlegen. Leer lassen = anonym, dann nur alle 4 Minuten neue Daten.</small>";
-  h += "<label>OpenSky client_secret</label><input name=ossec type=password autocapitalize=off";
+  h += "<label>OpenSky client_secret</label><input name=ossec type=password autocapitalize=off autocorrect=off spellcheck=false";
   if (cfg.osSecret.length()) h += " placeholder=\"(leer lassen = unverändert)\"";
   h += "><button>Speichern &amp; neu starten</button></form></body></html>";
   web.send(200, "text/html; charset=utf-8", h);
+}
+
+// entfernt Leerzeichen, Anfuehrungszeichen und Kommas, falls aus der JSON-Datei kopiert
+static String cleanVal(String v) {
+  v.trim();
+  int c = v.indexOf(':');                       // z.B. "clientId": "abc"
+  if (v.startsWith("\"") && c > 0) v = v.substring(c + 1);
+  v.trim();
+  while (v.length() && (v[0] == '"' || v[0] == '\'' )) v.remove(0, 1);
+  while (v.length() && (v[v.length() - 1] == '"' || v[v.length() - 1] == ',' || v[v.length() - 1] == '\'')) v.remove(v.length() - 1);
+  v.trim();
+  return v;
 }
 
 static void handleSave() {
@@ -816,10 +851,21 @@ static void handleSave() {
     p.putDouble("lon", pos.substring(c + 1).toDouble());
   }
   p.putInt("alt", web.arg("alt").toInt());
-  String osid = web.arg("osid"); osid.trim();
+  String osid = cleanVal(web.arg("osid"));
+  String ossec = cleanVal(web.arg("ossec"));
+  String creds = web.arg("creds"); creds.trim();
+  if (creds.length()) {                         // Inhalt der credentials.json eingefuegt
+    JsonDocument j;
+    if (!deserializeJson(j, creds)) {
+      const char *id = j["clientId"] | (j["client_id"] | "");
+      const char *sec = j["clientSecret"] | (j["client_secret"] | "");
+      if (id[0]) osid = id;
+      if (sec[0]) ossec = sec;
+    }
+  }
   p.putString("osid", osid);
   if (!osid.length()) p.putString("ossec", "");
-  else if (web.arg("ossec").length()) { String s = web.arg("ossec"); s.trim(); p.putString("ossec", s); }
+  else if (ossec.length()) p.putString("ossec", ossec);
   p.end();
   web.send(200, "text/html; charset=utf-8",
            "<meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
