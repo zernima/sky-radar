@@ -625,6 +625,237 @@ static void computeIssPass() {
   xSemaphoreGive(mtx);
 }
 
+// ================================================================== Regenradar (DWD ueber Bright Sky)
+#include "mbedtls/base64.h"
+#if __has_include("rom/miniz.h")
+#include "rom/miniz.h"
+#else
+#include "esp32s3/rom/miniz.h"
+#endif
+
+#define RAIN_MAX_FRAMES 25
+#define RAIN_MAX_SIDE   250
+#define RAIN_MAX_PX     (RAIN_MAX_SIDE * RAIN_MAX_SIDE)
+#define RAIN_B64_MAX    (RAIN_MAX_PX * 2 + 1024)
+#define RAIN_REQ_DIST_M 230000          // Kantenlaenge des angefragten Ausschnitts
+
+struct RainMeta {
+  int w, h, n, nowIdx;
+  float x0, y0;                        // eigener Standort im Gitter (Pixel)
+  time_t t[RAIN_MAX_FRAMES];
+  time_t loadedAt;
+  uint8_t nowClass;                    // Regenstaerke hier jetzt (0 = trocken)
+  int startsInMin, endsInMin;          // -1 = nicht innerhalb der Vorhersage
+};
+static RainMeta rainMeta = {};                       // unter mtx
+static uint8_t *rainBuf[2] = {nullptr, nullptr};     // Staerkeklassen, n*w*h, PSRAM
+static int rainFront = 0;                            // unter mtx
+static uint8_t *rainTmp16 = nullptr, *rainB64 = nullptr;
+static char statusRain[60] = "lade Regenradar...";
+
+// Klasse aus 0,01 mm / 5 min  (Schwellen ~0.1 / 0.5 / 1 / 2 / 5 / 10 / 20 / 50 mm/h)
+static uint8_t rainClass(uint16_t v) {
+  if (v < 1) return 0;
+  if (v < 4) return 1;
+  if (v < 8) return 2;
+  if (v < 17) return 3;
+  if (v < 42) return 4;
+  if (v < 83) return 5;
+  if (v < 167) return 6;
+  if (v < 417) return 7;
+  return 8;
+}
+
+static time_t parseIsoUtc(const char *s) {
+  int Y, M, D, h, m, sec = 0;
+  if (sscanf(s, "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &m, &sec) < 5) return 0;
+  Y -= M <= 2;
+  long era = (Y >= 0 ? Y : Y - 399) / 400;
+  unsigned yoe = (unsigned)(Y - era * 400);
+  unsigned doy = (153 * (M + (M > 2 ? -3 : 9)) + 2) / 5 + D - 1;
+  unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  long days = era * 146097 + (long)doe - 719468;
+  return (time_t)days * 86400 + h * 3600 + m * 60 + sec;
+}
+
+static uint8_t rainAt(const uint8_t *g, const RainMeta &m, int cx, int cy, int rad) {
+  uint8_t best = 0;
+  for (int y = cy - rad; y <= cy + rad; y++)
+    for (int x = cx - rad; x <= cx + rad; x++)
+      if (x >= 0 && y >= 0 && x < m.w && y < m.h && g[y * m.w + x] > best) best = g[y * m.w + x];
+  return best;
+}
+
+static bool fetchRain() {
+  if (!rainBuf[0] || !rainBuf[1] || !rainTmp16 || !rainB64) { setStatus(statusRain, "Regenradar: zu wenig Speicher"); return false; }
+  char url[200];
+  snprintf(url, sizeof url, "https://api.brightsky.dev/radar?lat=%.4f&lon=%.4f&distance=%d&format=compressed",
+           HOME_LAT, HOME_LON, RAIN_REQ_DIST_M);
+  WiFiClientSecure cli; cli.setInsecure();
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setTimeout(20000);
+  if (!http.begin(cli, url)) return false;
+  http.setUserAgent("sky-radar/1.0 (ESP32)");
+  int code = http.GET();
+  if (code != 200) { http.end(); setStatus(statusRain, "Regenradar: Fehler %d", code); return false; }
+
+  JsonDocument filter;
+  filter["radar"][0]["timestamp"] = true;
+  filter["radar"][0]["precipitation_5"] = true;
+  filter["latlon_position"] = true;
+  filter["bbox"] = true;
+  JsonDocument doc(&psAlloc);
+  DeserializationError e = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+  http.end();
+  if (e) { setStatus(statusRain, "Regenradar: %s", e.c_str()); return false; }
+
+  int back;
+  xSemaphoreTake(mtx, portMAX_DELAY); back = 1 - rainFront; xSemaphoreGive(mtx);
+  uint8_t *dst = rainBuf[back];
+
+  RainMeta m = {};
+  m.x0 = doc["latlon_position"]["x"] | -1.0f;
+  m.y0 = doc["latlon_position"]["y"] | -1.0f;
+  int w = 0, h = 0;
+  JsonArray bb = doc["bbox"];
+  if (!bb.isNull() && bb.size() == 4) {
+    w = (int)bb[3] - (int)bb[1] + 1;
+    h = (int)bb[2] - (int)bb[0] + 1;
+  }
+  int byteOrder = -1;                                  // 0 = little endian, 1 = big endian
+  for (JsonObject f : doc["radar"].as<JsonArray>()) {
+    if (m.n >= RAIN_MAX_FRAMES) break;
+    const char *b64 = f["precipitation_5"] | "";
+    size_t olen = 0;
+    if (mbedtls_base64_decode(rainB64, RAIN_B64_MAX, &olen, (const unsigned char *)b64, strlen(b64)) != 0) continue;
+    size_t outLen = tinfl_decompress_mem_to_mem(rainTmp16, RAIN_MAX_PX * 2, rainB64, olen, TINFL_FLAG_PARSE_ZLIB_HEADER);
+    if (outLen == TINFL_DECOMPRESS_MEM_TO_MEM_FAILED || outLen < 4) continue;
+    int px = outLen / 2;
+    if (w <= 0 || h <= 0 || w * h != px) {             // ohne bbox: quadratisch annehmen
+      int sq = (int)lroundf(sqrtf((float)px));
+      if (sq * sq != px) continue;
+      w = h = sq;
+    }
+    if (px > RAIN_MAX_PX) continue;
+    if (byteOrder < 0) {                               // Byte-Reihenfolge an den Werten erkennen
+      long bigLE = 0, bigBE = 0;
+      for (int i = 0; i < px; i += 7) {
+        uint16_t le = rainTmp16[2 * i] | (rainTmp16[2 * i + 1] << 8);
+        uint16_t be = (rainTmp16[2 * i] << 8) | rainTmp16[2 * i + 1];
+        if (le > 5000) bigLE++;
+        if (be > 5000) bigBE++;
+      }
+      byteOrder = bigBE < bigLE ? 1 : 0;
+    }
+    uint8_t *out = dst + (size_t)m.n * px;
+    for (int i = 0; i < px; i++) {
+      uint16_t v = byteOrder ? (uint16_t)((rainTmp16[2 * i] << 8) | rainTmp16[2 * i + 1])
+                             : (uint16_t)(rainTmp16[2 * i] | (rainTmp16[2 * i + 1] << 8));
+      out[i] = rainClass(v);
+    }
+    m.t[m.n] = parseIsoUtc(f["timestamp"] | "");
+    m.n++;
+  }
+  if (!m.n) { setStatus(statusRain, "Regenradar: keine Daten"); return false; }
+  m.w = w; m.h = h;
+  if (m.x0 < 0 || m.y0 < 0) { m.x0 = w / 2.0f; m.y0 = h / 2.0f; }
+  time_t now = time(nullptr);
+  m.nowIdx = 0;
+  for (int i = 0; i < m.n; i++) if (m.t[i] && m.t[i] <= now) m.nowIdx = i;
+  m.loadedAt = now;
+  // Regen am eigenen Standort (3 km Umkreis)
+  int hx = (int)m.x0, hy = (int)m.y0;
+  m.nowClass = rainAt(dst + (size_t)m.nowIdx * w * h, m, hx, hy, 3);
+  m.startsInMin = -1; m.endsInMin = -1;
+  for (int i = m.nowIdx + 1; i < m.n; i++) {
+    uint8_t c = rainAt(dst + (size_t)i * w * h, m, hx, hy, 3);
+    int mins = (int)((m.t[i] - now) / 60);
+    if (!m.nowClass && c && m.startsInMin < 0) { m.startsInMin = mins < 0 ? 0 : mins; break; }
+    if (m.nowClass && !c && m.endsInMin < 0) { m.endsInMin = mins < 0 ? 0 : mins; break; }
+  }
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  rainFront = back;
+  rainMeta = m;
+  statusRain[0] = 0;
+  xSemaphoreGive(mtx);
+  return true;
+}
+
+// ================================================================== Blitze (Blitzortung.org ueber MQTT)
+#include <PubSubClient.h>
+
+#define MAX_STRIKES 400
+struct Strike { float eKm, nKm; uint32_t t; };
+static Strike strikes[MAX_STRIKES];                 // Ringpuffer, unter mtx
+static int strikeHead = 0, strikeCount = 0;
+static volatile bool blitzConnected = false;
+
+static void geohash(double lat, double lon, int prec, char *out) {
+  static const char *b32 = "0123456789bcdefghjkmnpqrstuvwxyz";
+  double la[2] = {-90, 90}, lo[2] = {-180, 180};
+  bool even = true; int bit = 0, ch = 0, i = 0;
+  while (i < prec) {
+    if (even) { double mid = (lo[0] + lo[1]) / 2; if (lon > mid) { ch |= 1 << (4 - bit); lo[0] = mid; } else lo[1] = mid; }
+    else      { double mid = (la[0] + la[1]) / 2; if (lat > mid) { ch |= 1 << (4 - bit); la[0] = mid; } else la[1] = mid; }
+    even = !even;
+    if (bit < 4) bit++;
+    else { out[i++] = b32[ch]; bit = 0; ch = 0; }
+  }
+  out[i] = 0;
+}
+
+static void onStrike(char *topic, byte *payload, unsigned int len) {
+  JsonDocument d;
+  if (deserializeJson(d, payload, len)) return;
+  float lat = d["lat"] | 999.0f, lon = d["lon"] | 999.0f;
+  if (lat > 900 || lon > 900) return;
+  float e = (lon - HOME_LON) * kmPerDegLon(), n = (lat - HOME_LAT) * KM_PER_DEG_LAT;
+  if (e * e + n * n > 220.0f * 220.0f) return;
+  uint32_t t = timeValid() ? (uint32_t)time(nullptr) : 0;
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  strikes[strikeHead] = {e, n, t};
+  strikeHead = (strikeHead + 1) % MAX_STRIKES;
+  if (strikeCount < MAX_STRIKES) strikeCount++;
+  xSemaphoreGive(mtx);
+}
+
+static void mqttTask(void *) {
+  WiFiClient net;
+  PubSubClient mq(net);
+  mq.setServer("blitzortung.ha.sed.pl", 1883);
+  mq.setBufferSize(4096);
+  mq.setKeepAlive(60);
+  mq.setSocketTimeout(10);
+  mq.setCallback(onStrike);
+  // Geohash-Zellen (ca. 156 km) um den Standort und die Nachbarzellen abonnieren
+  char topics[9][40]; int nt = 0;
+  for (int dy = -1; dy <= 1; dy++)
+    for (int dx = -1; dx <= 1; dx++) {
+      char gh[4]; geohash(HOME_LAT + dy * 1.3, HOME_LON + dx * 1.3, 3, gh);
+      char tp[40]; snprintf(tp, sizeof tp, "blitzortung/1.1/%c/%c/%c/#", gh[0], gh[1], gh[2]);
+      bool dup = false;
+      for (int i = 0; i < nt; i++) if (!strcmp(topics[i], tp)) dup = true;
+      if (!dup) strlcpy(topics[nt++], tp, 40);
+    }
+  for (;;) {
+    if (WiFi.status() != WL_CONNECTED) { blitzConnected = false; vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
+    if (!mq.connected()) {
+      blitzConnected = false;
+      char id[32]; snprintf(id, sizeof id, "sky-radar-%08lx", (unsigned long)(ESP.getEfuseMac() & 0xffffffff));
+      if (mq.connect(id)) {
+        for (int i = 0; i < nt; i++) mq.subscribe(topics[i], 0);
+        blitzConnected = true;
+      } else {
+        vTaskDelay(pdMS_TO_TICKS(30000));
+        continue;
+      }
+    }
+    mq.loop();
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+}
+
 // ================================================================== Netz-Task (Kern 0)
 static void netTask(void *) {
   uint32_t nextPollMs = 0, nextTleMs = 0, lastSatMs = 0, lastPathMs = 0;
@@ -645,6 +876,13 @@ static void netTask(void *) {
       uint32_t wait = pollOpenSky();
       uint32_t interval = (osHasClient() && !osLoginFailed) ? OPENSKY_POLL_S : OPENSKY_POLL_ANON_S;
       nextPollMs = millis() + 1000UL * (wait ? wait : interval);
+    }
+
+    // --- Regenradar alle 5 Minuten
+    static uint32_t nextRainMs = 0;
+    if (timeValid() && (int32_t)(millis() - nextRainMs) >= 0) {
+      bool ok = fetchRain();
+      nextRainMs = millis() + (ok ? 300000UL : 120000UL);
     }
 
     // --- Typ & Strecke, hoechstens alle 1,5 s eine Abfrage
@@ -680,7 +918,19 @@ static void netTask(void *) {
 }
 
 // ================================================================== Oberflaeche (Kern 1)
-enum Mode { MODE_AIR, MODE_SAT };
+enum Mode { MODE_AIR, MODE_SAT, MODE_RAIN };
+static Mode nextMode(Mode m) { return m == MODE_AIR ? MODE_SAT : (m == MODE_SAT ? MODE_RAIN : MODE_AIR); }
+static uint32_t lastTouchMs = 0;
+// Wetter-Ansicht (nur Oberflaeche)
+static uint8_t *rainFrameS = nullptr;                 // aktuell gezeigtes Radarbild
+static RainMeta rainMetaS = {};
+static int rainShowIdx = 0;
+static bool rainPlay = true;
+static uint32_t rainStepMs = 0;
+static int rainRangeIdx = 1;
+static const int RAIN_RANGES[] = {25, 50, 100};
+static Strike strikeS[MAX_STRIKES]; static int strikeSN = 0;
+static bool blitzConnS = false;
 static Mode mode = MODE_AIR;
 static char selIcao[7] = "";
 static uint32_t selNorad = 0;
@@ -707,6 +957,9 @@ static void snapshot() {
   memcpy(satS, satNet, satNetN * sizeof(SatView)); satSN = satNetN;
   memcpy(pathS, pathNet, pathNetN * sizeof(PathPt)); pathSN = pathNetN; pathSNorad = pathNetNorad;
   issNextS = issNext; issVisS = issVisNext; issKnownS = issKnown;
+  strikeSN = 0;
+  for (int i = 0; i < strikeCount; i++) strikeS[strikeSN++] = strikes[i];
+  blitzConnS = blitzConnected;
   tleAtS = tleLoadedAt;
   strlcpy(stAirS, statusAir, sizeof stAirS);
   strlcpy(stSatS, statusSat, sizeof stSatS);
@@ -847,7 +1100,12 @@ static void drawBottomBar(const char *center, bool arrows) {
   if (arrows) button(8, BAR_Y, 54, 36, "<", true);
   button(68, BAR_Y, 58, 36, "Aa", showLabels);
   txt(240, BAR_Y + 25, F_BIG, C_TXT, center, AL_C);
-  button(354, BAR_Y, 62, 36, mode == MODE_AIR ? "SAT" : "FLUG", false);
+  {   // Modus-Taste zeigt den naechsten Modus
+    const char *nm = mode == MODE_AIR ? "Sat" : (mode == MODE_SAT ? "Wetter" : "Flug");
+    gfx->fillRoundRect(340, BAR_Y, 74, 36, 10, C_BTN_OFF);
+    char b[16]; snprintf(b, sizeof b, "%s >", nm);
+    txt(377, BAR_Y + 23, F_MED, C_TXT, b, AL_C);
+  }
   if (arrows) button(420, BAR_Y, 54, 36, ">", true);
 }
 
@@ -1074,30 +1332,216 @@ static void drawSat() {
   drawBottomBar("Himmel", false);
 }
 
+// ------------------------------------------------------------------ Wetter (Regen + Blitze)
+static uint16_t RAIN_COL[9];
+static void initRainColors() {
+  RAIN_COL[0] = 0;
+  RAIN_COL[1] = col(45, 95, 165);     // sehr leicht
+  RAIN_COL[2] = col(35, 135, 225);    // leicht
+  RAIN_COL[3] = col(25, 195, 205);
+  RAIN_COL[4] = col(45, 205, 95);     // maessig
+  RAIN_COL[5] = col(235, 220, 45);
+  RAIN_COL[6] = col(250, 150, 35);    // stark
+  RAIN_COL[7] = col(240, 55, 45);
+  RAIN_COL[8] = col(225, 70, 225);    // Unwetter
+}
+static const char *rainWord(uint8_t c) {
+  if (c <= 2) return "leichter Regen";
+  if (c <= 4) return "m\xC3\xA4\xC3\x9Figer Regen";
+  if (c <= 6) return "starker Regen";
+  return "Starkregen";
+}
+
+static void drawRain() {
+  const uint16_t disc = col(10, 22, 30);
+  int rk = RAIN_RANGES[rainRangeIdx];
+  float pxPerKm = (float)R / rk;
+  gfx->fillScreen(C_BG);
+  gfx->fillCircle(CX, CY, R, disc);
+
+  // passendes Radarbild holen (Animation: 1 h Vergangenheit + 1 h Vorhersage)
+  RainMeta m;
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  m = rainMeta;
+  if (m.n) {
+    if (!rainPlay) rainShowIdx = m.nowIdx;
+    else if (millis() - rainStepMs > (rainShowIdx == m.n - 1 ? 1500u : 350u)) {
+      rainShowIdx = (rainShowIdx + 1) % m.n;
+      rainStepMs = millis();
+    }
+    if (rainShowIdx >= m.n) rainShowIdx = 0;
+    if (rainFrameS && rainBuf[rainFront])
+      memcpy(rainFrameS, rainBuf[rainFront] + (size_t)rainShowIdx * m.w * m.h, (size_t)m.w * m.h);
+  }
+  char stRain[60]; strlcpy(stRain, statusRain, sizeof stRain);
+  xSemaphoreGive(mtx);
+
+  uint16_t *fb = gfx->getFramebuffer();
+  if (m.n && fb && rainFrameS) {
+    // Gitter des DWD: polarstereographisch, 1 km bei 60 Grad N, Mittelmeridian 10 Grad O
+    float k = (1.0f + sinf(60.0f * DEG_TO_RAD)) / (1.0f + sinf(HOME_LAT * DEG_TO_RAD));   // Gitterpixel je km
+    float th = (HOME_LON - 10.0f) * DEG_TO_RAD, ct = cosf(th), st = sinf(th);
+    float kmPerPx = 1.0f / pxPerKm;
+    for (int sy = CY - R + 1; sy < CY + R; sy++) {
+      int dy = sy - CY;
+      int half = (int)sqrtf((float)(R * R - dy * dy)) - 1;
+      float n = -dy * kmPerPx;
+      for (int sx = CX - half; sx <= CX + half; sx++) {
+        float e = (sx - CX) * kmPerPx;
+        int gx = (int)(m.x0 + k * (e * ct - n * st));
+        int gy = (int)(m.y0 - k * (e * st + n * ct));
+        if ((unsigned)gx >= (unsigned)m.w || (unsigned)gy >= (unsigned)m.h) continue;
+        uint8_t c = rainFrameS[gy * m.w + gx];
+        if (c) fb[sy * 480 + sx] = RAIN_COL[c];
+      }
+    }
+  }
+
+  // Ringe
+  for (int i = 1; i <= 3; i++) gfx->drawCircle(CX, CY, R * i / 4, col(40, 75, 95));
+  gfx->drawCircle(CX, CY, R, col(70, 150, 200));
+  gfx->drawCircle(CX, CY, R - 1, col(70, 150, 200));
+  for (int i = 1; i <= 3; i++) {
+    char b[10]; snprintf(b, sizeof b, "%g km", rk * i / 4.0f);
+    int x, y; polar(28, R * i / 4.0f, x, y);
+    txt(x + 3, y - 2, F_SMALL, col(110, 150, 175), b);
+  }
+  const char *lbl[] = {"N", "O", "S", "W"};
+  for (int i = 0; i < 4; i++) { int x, y; polar(i * 90, R - 20, x, y); txt(x, y + 5, F_MED, col(110, 170, 210), lbl[i], AL_C); }
+
+  // Blitze der letzten Stunde (frisch = weiss, alt = dunkelrot)
+  uint32_t now = timeValid() ? (uint32_t)time(nullptr) : 0;
+  int n30 = 0;
+  for (int i = 0; i < strikeSN; i++) {
+    Strike &b = strikeS[i];
+    if (!b.t || !now) continue;
+    uint32_t age = now - b.t;
+    if (age > 3600) continue;
+    float d = sqrtf(b.eKm * b.eKm + b.nKm * b.nKm);
+    if (d <= rk && age <= 1800) n30++;
+    if (d > rk) continue;
+    int x = CX + lroundf(b.eKm * pxPerKm), y = CY - lroundf(b.nKm * pxPerKm);
+    uint16_t c = age < 300 ? col(255, 255, 255) : (age < 900 ? C_YELLOW : (age < 1800 ? col(255, 140, 40) : col(170, 50, 40)));
+    int sz = age < 300 ? 5 : 4;
+    gfx->drawLine(x - sz, y, x + sz, y, c); gfx->drawLine(x, y - sz, x, y + sz, c);
+    if (age < 300) { gfx->drawLine(x - sz, y + 1, x + sz, y + 1, c); gfx->drawLine(x + 1, y - sz, x + 1, y + sz, c); }
+  }
+
+  // eigener Standort
+  gfx->drawCircle(CX, CY, 5, C_TXT);
+  gfx->fillCircle(CX, CY, 2, C_TXT);
+
+  // Kopfleiste
+  char sub[90], cnt[28];
+  uint16_t subCol = C_DIM;
+  if (stRain[0] && !m.n) { strlcpy(sub, stRain, sizeof sub); subCol = C_ORANGE; }
+  else if (m.nowClass) {
+    if (m.endsInMin >= 0) snprintf(sub, sizeof sub, "Hier: %s \xC2\xB7 h\xC3\xB6rt in ca. %d min auf", rainWord(m.nowClass), m.endsInMin);
+    else snprintf(sub, sizeof sub, "Hier: %s \xC2\xB7 h\xC3\xA4lt noch \xC3\xBC" "ber 1 h an", rainWord(m.nowClass));
+    subCol = C_CYAN;
+  } else if (m.startsInMin >= 0) { snprintf(sub, sizeof sub, "Hier trocken \xC2\xB7 Regen in ca. %d min", m.startsInMin); subCol = C_YELLOW; }
+  else if (m.n) strlcpy(sub, "Hier trocken \xC2\xB7 kein Regen in der n\xC3\xA4" "chsten Stunde", sizeof sub);
+  else strlcpy(sub, "lade Regenradar...", sizeof sub);
+  if (!blitzConnS) strlcpy(cnt, "Blitze: verbinde...", sizeof cnt);
+  else if (n30) snprintf(cnt, sizeof cnt, "%d Blitze (30 min)", n30);
+  else strlcpy(cnt, "keine Blitze", sizeof cnt);
+  drawTopBar(sub, subCol, cnt, C_CYAN);
+
+  // Zeitleiste und Legende
+  char center[24] = "";
+  if (m.n) {
+    int dmin = (int)((m.t[rainShowIdx] - m.t[m.nowIdx]) / 60);
+    if (dmin == 0) strlcpy(center, "jetzt", sizeof center);
+    else snprintf(center, sizeof center, "%s%d min", dmin > 0 ? "+" : "", dmin);
+    int x0 = 150, x1 = 330, y = BAR_Y - 10;
+    gfx->drawFastHLine(x0, y, x1 - x0, C_BORDER);
+    int xn = x0 + (x1 - x0) * m.nowIdx / (m.n > 1 ? m.n - 1 : 1);
+    gfx->drawFastHLine(xn, y, x1 - xn, col(60, 110, 150));      // Vorhersage-Abschnitt
+    gfx->drawFastVLine(xn, y - 4, 9, C_TXT);
+    int xs = x0 + (x1 - x0) * rainShowIdx / (m.n > 1 ? m.n - 1 : 1);
+    gfx->fillCircle(xs, y, 4, rainShowIdx > m.nowIdx ? C_CYAN : C_TXT);
+  }
+  txt(10, BAR_Y - 12, F_SMALL, C_DIM, "DWD \xC2\xB7 Blitzortung.org");
+  for (int c = 1; c <= 8; c++) gfx->fillRect(354 + (c - 1) * 14, BAR_Y - 17, 13, 8, RAIN_COL[c]);
+  if (m.n && rainShowIdx > m.nowIdx) strlcat(center, " Vorhersage", sizeof center);
+
+  char rng[16]; snprintf(rng, sizeof rng, "%d km", rk);
+  drawBottomBar(m.n ? center : rng, true);
+}
+
+// Hinweisband: ISS kommt / ist sichtbar, oder Gewitter in der Naehe
+static void drawBanner() {
+  if (!timeValid()) return;
+  time_t now = time(nullptr);
+  char msg[90] = "";
+  uint16_t bg = 0;
+  if (issVisS.start && now >= issVisS.start - 300 && now <= issVisS.end) {
+    if (now < issVisS.start) {
+      int mins = (int)((issVisS.start - now + 59) / 60);
+      snprintf(msg, sizeof msg, "ISS in %d min \xC2\xB7 kommt aus %s \xC2\xB7 max. %d\xC2\xB0 hoch", mins, compass16(issVisS.startAz), (int)issVisS.maxEl);
+    } else {
+      bool found = false;
+      for (int i = 0; i < satSN; i++)
+        if (satS[i].norad == ISS_NORAD) {
+          snprintf(msg, sizeof msg, "ISS jetzt sichtbar! Richtung %s, %d\xC2\xB0 hoch", compass16(satS[i].az), (int)satS[i].el);
+          found = true;
+        }
+      if (!found) strlcpy(msg, "ISS jetzt sichtbar!", sizeof msg);
+    }
+    bg = col(120, 95, 10);
+  } else {
+    float best = 1e9; uint32_t bestAge = 0;
+    for (int i = 0; i < strikeSN; i++) {
+      if (!strikeS[i].t) continue;
+      uint32_t age = (uint32_t)now - strikeS[i].t;
+      if (age > 600) continue;
+      float d = sqrtf(strikeS[i].eKm * strikeS[i].eKm + strikeS[i].nKm * strikeS[i].nKm);
+      if (d < best) { best = d; bestAge = age; }
+    }
+    if (best <= 15.0f) {
+      snprintf(msg, sizeof msg, "Gewitter! Blitz in %.0f km (vor %lu min)", best, (unsigned long)(bestAge / 60));
+      bg = col(140, 45, 20);
+    }
+  }
+  if (!msg[0]) return;
+  gfx->fillRoundRect(8, TOP_H + 6, 464, 28, 10, bg);
+  txt(240, TOP_H + 25, F_MED, col(255, 255, 255), msg, AL_C);
+}
+
 // ------------------------------------------------------------------ Touch-Logik
 static void clearSelection() {
   selIcao[0] = 0; selNorad = 0; wantPathNorad = 0;
   xSemaphoreTake(mtx, portMAX_DELAY); wantInfoIcao[0] = 0; xSemaphoreGive(mtx);
 }
 
+static void switchMode() {
+  mode = nextMode(mode);
+  clearSelection();
+}
+
 static void onTap(int x, int y) {
-  if (y < TOP_H) {                                          // Kopfleiste: Modus wechseln
-    mode = mode == MODE_AIR ? MODE_SAT : MODE_AIR;
-    clearSelection();
-    return;
-  }
+  lastTouchMs = millis();
+  if (y < TOP_H) { switchMode(); return; }                 // Kopfleiste: Modus wechseln
   if (y >= BAR_Y - 6) {                                     // Bedienleiste
-    if (x >= 64 && x < 130) {
+    int nR = sizeof(RANGES_KM) / sizeof(RANGES_KM[0]);
+    int nRR = sizeof(RAIN_RANGES) / sizeof(RAIN_RANGES[0]);
+    if (x >= 64 && x < 132) {
       showLabels = !showLabels;
       Preferences p; p.begin("radar", false); p.putBool("labels", showLabels); p.end();
-    } else if (x >= 348 && x < 418) {
-      mode = mode == MODE_AIR ? MODE_SAT : MODE_AIR;
-      clearSelection();
-    } else if (mode == MODE_AIR && x < 64 && rangeIdx > 0) {
-      rangeIdx = rangeIdx - 1; rangeChanged = true;
-    } else if (mode == MODE_AIR && x >= 418 && rangeIdx < (int)(sizeof(RANGES_KM) / sizeof(RANGES_KM[0])) - 1) {
-      rangeIdx = rangeIdx + 1; rangeChanged = true;
+    } else if (x >= 336 && x < 416) {
+      switchMode();
+    } else if (x < 64) {
+      if (mode == MODE_AIR && rangeIdx > 0) { rangeIdx = rangeIdx - 1; rangeChanged = true; }
+      if (mode == MODE_RAIN && rainRangeIdx > 0) rainRangeIdx--;
+    } else if (x >= 418) {
+      if (mode == MODE_AIR && rangeIdx < nR - 1) { rangeIdx = rangeIdx + 1; rangeChanged = true; }
+      if (mode == MODE_RAIN && rainRangeIdx < nRR - 1) rainRangeIdx++;
     }
+    return;
+  }
+  if (mode == MODE_RAIN) {                                  // Tipp aufs Radar: Animation an/aus
+    rainPlay = !rainPlay;
+    rainStepMs = millis();
     return;
   }
   // Tipp auf die Infokarte schliesst sie
@@ -1287,8 +1731,13 @@ void setup() {
   if (!gfx->begin()) Serial.println("Display-Init fehlgeschlagen (PSRAM?)");
   gfx->setUTF8Print(true);
   initColors();
+  initRainColors();
   mtx = xSemaphoreCreateMutex();
   infoCache = (AcInfo *)heap_caps_calloc(MAX_INFO, sizeof(AcInfo), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  for (int i = 0; i < 2; i++) rainBuf[i] = (uint8_t *)heap_caps_malloc((size_t)RAIN_MAX_FRAMES * RAIN_MAX_PX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  rainTmp16 = (uint8_t *)heap_caps_malloc(RAIN_MAX_PX * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  rainB64 = (uint8_t *)heap_caps_malloc(RAIN_B64_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  rainFrameS = (uint8_t *)heap_caps_malloc(RAIN_MAX_PX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!touchBegin()) Serial.println("GT911 nicht gefunden");
   loadSettings();
   { Preferences p; p.begin("radar", true); showLabels = p.getBool("labels", true); p.end(); }
@@ -1320,7 +1769,8 @@ void setup() {
   splash("WLAN ok, hole Daten...");
   configTzTime(TZ_INFO, "pool.ntp.org", "time.cloudflare.com");
   web.begin();
-  xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(netTask, "net", 32768, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(mqttTask, "blitz", 8192, nullptr, 1, nullptr, 0);
 }
 
 void loop() {
@@ -1337,6 +1787,18 @@ void loop() {
   if (millis() - lastFrame < 80) { delay(2); return; }   // ca. 12 fps, entlastet den PSRAM
   lastFrame = millis();
   snapshot();
-  if (mode == MODE_AIR) drawAir(); else drawSat();
+  // sichtbarer ISS-Ueberflug: automatisch zur Himmelsansicht (wenn niemand bedient)
+  static time_t issSwitchedFor = 0;
+  time_t tn = time(nullptr);
+  if (issVisS.start && tn >= issVisS.start && tn <= issVisS.end && issSwitchedFor != issVisS.start &&
+      millis() - lastTouchMs > 60000) {
+    mode = MODE_SAT; clearSelection();
+    selNorad = ISS_NORAD; wantPathNorad = ISS_NORAD;
+    issSwitchedFor = issVisS.start;
+  }
+  if (mode == MODE_AIR) drawAir();
+  else if (mode == MODE_SAT) drawSat();
+  else drawRain();
+  drawBanner();
   gfx->flush();
 }
