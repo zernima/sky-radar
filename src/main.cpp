@@ -297,6 +297,140 @@ static uint32_t pollOpenSky() {
   return 0;
 }
 
+// ================================================================== Typ & Strecke (adsbdb.com)
+struct AcInfo {
+  char icao[7];
+  char type[6];       // ICAO-Typcode, z.B. A20N
+  char model[30];     // z.B. Airbus A320 271N
+  char reg[10];       // Kennzeichen
+  char fromC[5], toC[5];      // IATA-Code
+  char fromN[22], toN[22];    // Stadt
+  uint8_t state;      // 1 = gefunden, 2 = unbekannt
+  uint32_t usedMs;
+};
+#define MAX_INFO 160
+static AcInfo *infoCache = nullptr;   // PSRAM, nur unter mtx
+static char wantInfoIcao[7] = "";     // ausgewaehltes Flugzeug (Vorrang)
+
+// UTF-8 -> ASCII (die Displayschrift kann keine Umlaute)
+static void fold(const char *in, char *out, size_t n) {
+  size_t o = 0;
+  const unsigned char *p = (const unsigned char *)in;
+  while (*p && o + 3 < n) {
+    if (*p < 0x80) { out[o++] = *p++; continue; }
+    if (*p == 0xC3 && p[1]) {
+      const char *r = nullptr;
+      switch (p[1]) {
+        case 0xA4: r = "ae"; break; case 0xB6: r = "oe"; break; case 0xBC: r = "ue"; break;
+        case 0x84: r = "Ae"; break; case 0x96: r = "Oe"; break; case 0x9C: r = "Ue"; break;
+        case 0x9F: r = "ss"; break;
+        case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA5: r = "a"; break;
+        case 0xA7: r = "c"; break;
+        case 0xA8: case 0xA9: case 0xAA: case 0xAB: r = "e"; break;
+        case 0xAC: case 0xAD: case 0xAE: case 0xAF: r = "i"; break;
+        case 0xB1: r = "n"; break;
+        case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB8: r = "o"; break;
+        case 0xB9: case 0xBA: case 0xBB: r = "u"; break;
+        case 0x89: r = "E"; break;
+      }
+      if (r) for (; *r && o + 1 < n; r++) out[o++] = *r;
+      p += 2;
+      continue;
+    }
+    p++;                                           // andere Zeichen ueberspringen
+    while ((*p & 0xC0) == 0x80) p++;
+  }
+  out[o] = 0;
+}
+
+static AcInfo *findInfo(const char *icao) {        // nur unter mtx aufrufen
+  if (!infoCache) return nullptr;
+  for (int i = 0; i < MAX_INFO; i++) if (infoCache[i].state && strcmp(infoCache[i].icao, icao) == 0) return &infoCache[i];
+  return nullptr;
+}
+
+static uint32_t infoBackoffUntil = 0;
+
+static void fetchInfo(const char *icao, const char *callsign) {
+  char upIcao[7]; strlcpy(upIcao, icao, sizeof upIcao);
+  for (char *q = upIcao; *q; q++) *q = toupper(*q);
+  bool realCs = callsign[0] && strcmp(callsign, upIcao) != 0;
+  char url[140];
+  snprintf(url, sizeof url, "https://api.adsbdb.com/v0/aircraft/%s%s%s", icao,
+           realCs ? "?callsign=" : "", realCs ? callsign : "");
+  WiFiClientSecure cli; cli.setInsecure();
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setTimeout(10000);
+  if (!http.begin(cli, url)) return;
+  http.setUserAgent("sky-radar/1.0 (ESP32)");
+  int code = http.GET();
+  if (code == 429 || code < 0) { http.end(); infoBackoffUntil = millis() + 60000; return; }
+  AcInfo inf;
+  memset(&inf, 0, sizeof inf);
+  strlcpy(inf.icao, icao, sizeof inf.icao);
+  inf.state = 2;
+  if (code == 200) {
+    JsonDocument d(&psAlloc);
+    if (!deserializeJson(d, http.getStream())) {
+      JsonObject a = d["response"]["aircraft"];
+      if (!a.isNull()) {
+        strlcpy(inf.type, a["icao_type"] | "", sizeof inf.type);
+        String m = String(a["manufacturer"] | "") + " " + String(a["type"] | "");
+        m.trim();
+        fold(m.c_str(), inf.model, sizeof inf.model);
+        strlcpy(inf.reg, a["registration"] | "", sizeof inf.reg);
+        inf.state = 1;
+      }
+      JsonObject r = d["response"]["flightroute"];
+      if (!r.isNull()) {
+        const char *fc = r["origin"]["iata_code"] | "";
+        if (!fc[0]) fc = r["origin"]["icao_code"] | "";
+        const char *tc = r["destination"]["iata_code"] | "";
+        if (!tc[0]) tc = r["destination"]["icao_code"] | "";
+        strlcpy(inf.fromC, fc, sizeof inf.fromC);
+        strlcpy(inf.toC, tc, sizeof inf.toC);
+        fold(r["origin"]["municipality"] | "", inf.fromN, sizeof inf.fromN);
+        fold(r["destination"]["municipality"] | "", inf.toN, sizeof inf.toN);
+        inf.state = 1;
+      }
+    }
+  }
+  http.end();
+  inf.usedMs = millis();
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  AcInfo *slot = findInfo(icao);
+  if (!slot) {                                     // freien oder aeltesten Platz nehmen
+    slot = &infoCache[0];
+    for (int i = 0; i < MAX_INFO; i++) {
+      if (!infoCache[i].state) { slot = &infoCache[i]; break; }
+      if (infoCache[i].usedMs < slot->usedMs) slot = &infoCache[i];
+    }
+  }
+  *slot = inf;
+  xSemaphoreGive(mtx);
+}
+
+// naechstes Flugzeug ohne Typ-/Streckendaten holen (ausgewaehltes zuerst)
+static void infoStep() {
+  char icao[7] = "", cs[9] = "";
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  if (wantInfoIcao[0] && !findInfo(wantInfoIcao)) {
+    for (int i = 0; i < acNetN; i++)
+      if (strcmp(acNet[i].icao, wantInfoIcao) == 0) { strlcpy(icao, acNet[i].icao, 7); strlcpy(cs, acNet[i].callsign, 9); break; }
+  }
+  if (!icao[0]) {
+    for (int i = 0; i < acNetN; i++) {
+      AcInfo *f = findInfo(acNet[i].icao);
+      if (f) { f->usedMs = millis(); continue; }
+      strlcpy(icao, acNet[i].icao, 7); strlcpy(cs, acNet[i].callsign, 9);
+      break;
+    }
+  }
+  xSemaphoreGive(mtx);
+  if (icao[0]) fetchInfo(icao, cs);
+}
+
 // ================================================================== Satelliten
 struct SatSlot { Sgp4 *sgp; char name[25]; uint32_t norad; bool station; };
 static SatSlot slots[MAX_SATS];
@@ -467,8 +601,15 @@ static void netTask(void *) {
     if (rangeReq || (int32_t)(ms - nextPollMs) >= 0) {
       if (rangeReq) { rangeChanged = false; lastRangePollMs = ms; }
       uint32_t wait = pollOpenSky();
-      uint32_t interval = osHasClient() ?OPENSKY_POLL_S : OPENSKY_POLL_ANON_S;
+      uint32_t interval = (osHasClient() && !osLoginFailed) ? OPENSKY_POLL_S : OPENSKY_POLL_ANON_S;
       nextPollMs = millis() + 1000UL * (wait ? wait : interval);
+    }
+
+    // --- Typ & Strecke, hoechstens alle 1,5 s eine Abfrage
+    static uint32_t lastInfoMs = 0;
+    if (infoCache && millis() - lastInfoMs > 1500 && (int32_t)(millis() - infoBackoffUntil) >= 0) {
+      lastInfoMs = millis();
+      infoStep();
     }
 
     // --- Satelliten (brauchen gueltige Uhrzeit)
@@ -498,6 +639,7 @@ static uint32_t selNorad = 0;
 
 // Momentaufnahmen fuer das Zeichnen
 static Aircraft acS[MAX_AC]; static int acSN = 0; static uint32_t acSAt = 0;
+static AcInfo acInfoS[MAX_AC];   // Typ/Strecke passend zu acS (state 0 = noch unbekannt)
 static SatView satS[MAX_SATS]; static int satSN = 0;
 static PathPt pathS[MAX_PATH]; static int pathSN = 0; static uint32_t pathSNorad = 0;
 static time_t issS = 0; static float issMaxS = 0; static bool issKnownS = false;
@@ -510,6 +652,10 @@ static int hitN = 0;
 static void snapshot() {
   xSemaphoreTake(mtx, portMAX_DELAY);
   memcpy(acS, acNet, acNetN * sizeof(Aircraft)); acSN = acNetN; acSAt = acFetchedAt;
+  for (int i = 0; i < acSN; i++) {
+    AcInfo *f = findInfo(acS[i].icao);
+    if (f) acInfoS[i] = *f; else acInfoS[i].state = 0;
+  }
   memcpy(satS, satNet, satNetN * sizeof(SatView)); satSN = satNetN;
   memcpy(pathS, pathNet, pathNetN * sizeof(PathPt)); pathSN = pathNetN; pathSNorad = pathNetNorad;
   issS = issStart; issMaxS = issMaxEl; issKnownS = issKnown;
@@ -620,7 +766,10 @@ static void drawAir() {
     if (a.onGround) strcpy(l2, "GND");
     else if (a.altM >= 0) snprintf(l2, sizeof l2, "FL%03d", (int)lroundf(a.altM * 3.28084f / 100));
     else l2[0] = 0;
-    text(x + 9, y - 9, 1, sel ? col(255, 255, 255) : colf(150, 255, 170, f), a.callsign);
+    char l1[20];
+    if (acInfoS[i].state == 1 && acInfoS[i].type[0]) snprintf(l1, sizeof l1, "%s %s", a.callsign, acInfoS[i].type);
+    else strlcpy(l1, a.callsign, sizeof l1);
+    text(x + 9, y - 9, 1, sel ? col(255, 255, 255) : colf(150, 255, 170, f), l1);
     text(x + 9, y, 1, sel ? col(220, 220, 220) : colf(80, 190, 110, f), l2);
   }
 
@@ -633,27 +782,44 @@ static void drawAir() {
   else if (acSAt && now) { snprintf(buf, sizeof buf, "OpenSky vor %lu s", (unsigned long)(now - acSAt)); text(10, 30, 1, grid, buf); }
   textRight(470, 30, 1, grid, "Kopfzeile tippen: SAT");
 
-  // Reichweite
-  snprintf(buf, sizeof buf, "%dkm", rk);
-  text(10, 368, 2, col(60, 255, 100), buf);
-  gfx->drawRoundRect(8, 392, 56, 40, 6, grid);   text(28, 401, 3, col(60, 255, 100), "-");
-  gfx->drawRoundRect(416, 392, 56, 40, 6, grid); text(436, 401, 3, col(60, 255, 100), "+");
+  // Reichweite (ausgeblendet, solange ein Flugzeug ausgewaehlt ist)
+  if (selIdx < 0) {
+    snprintf(buf, sizeof buf, "%dkm", rk);
+    text(10, 368, 2, col(60, 255, 100), buf);
+    gfx->drawRoundRect(8, 392, 56, 40, 6, grid);   text(28, 401, 3, col(60, 255, 100), "-");
+    gfx->drawRoundRect(416, 392, 56, 40, 6, grid); text(436, 401, 3, col(60, 255, 100), "+");
+  }
 
-  // Fusszeile
+  // Infofeld des ausgewaehlten Flugzeugs
   if (selIdx >= 0) {
     Aircraft &a = acS[selIdx];
+    AcInfo &in = acInfoS[selIdx];
     float dist = sqrtf(a.eKm * a.eKm + a.nKm * a.nKm);
-    text(10, 446, 2, col(255, 255, 255), a.callsign);
+    gfx->fillRect(0, 384, 480, 96, col(0, 18, 8));
+    gfx->drawFastHLine(0, 384, 480, grid);
+    text(10, 392, 2, col(255, 255, 255), a.callsign);
+    if (in.state == 1 && (in.model[0] || in.reg[0])) {
+      snprintf(buf, sizeof buf, "%s  %s", in.model, in.reg);
+      text(120, 396, 1, col(220, 220, 220), buf);
+    } else if (in.state == 0) text(120, 396, 1, col(140, 140, 140), "lade Typ...");
+    if (in.state == 1 && in.fromC[0] && in.toC[0]) {
+      snprintf(buf, sizeof buf, "%s > %s", in.fromC, in.toC);
+      text(10, 416, 2, col(60, 255, 100), buf);
+      snprintf(buf, sizeof buf, "%s > %s", in.fromN, in.toN);
+      text(120, 420, 1, col(170, 220, 180), buf);
+    } else if (in.state != 0) {
+      text(10, 420, 1, col(140, 140, 140), "Strecke unbekannt");
+    }
     char alt[16];
     if (a.onGround) strcpy(alt, "am Boden");
     else if (a.altM >= 0) snprintf(alt, sizeof alt, "%d m", (int)a.altM);
     else strcpy(alt, "? m");
-    snprintf(buf, sizeof buf, "%s  %d km/h  Kurs %d", alt,
-             a.velMs >= 0 ? (int)(a.velMs * 3.6f) : 0, a.trackDeg >= 0 ? (int)a.trackDeg : 0);
-    text(130, 446, 1, col(220, 220, 220), buf);
     const char *vs = a.vrate > 1 ? "steigt" : (a.vrate < -1 ? "sinkt" : "level");
-    snprintf(buf, sizeof buf, "%.0f km entfernt  %s  %s", dist, vs, a.country);
-    text(130, 460, 1, col(170, 170, 170), buf);
+    snprintf(buf, sizeof buf, "%s  %s  %d km/h  Kurs %d", alt, vs,
+             a.velMs >= 0 ? (int)(a.velMs * 3.6f) : 0, a.trackDeg >= 0 ? (int)a.trackDeg : 0);
+    text(10, 444, 1, col(220, 220, 220), buf);
+    snprintf(buf, sizeof buf, "%.0f km entfernt  |  %s", dist, a.country);
+    text(10, 458, 1, col(170, 170, 170), buf);
   } else {
     snprintf(buf, sizeof buf, "Flugzeug antippen  |  Einstellungen: http://%s", WiFi.localIP().toString().c_str());
     text(10, 452, 1, grid, buf);
@@ -740,9 +906,15 @@ static void onTap(int x, int y) {
   if (y < 52) {                                   // Kopfzeile: Modus wechseln
     mode = mode == MODE_AIR ? MODE_SAT : MODE_AIR;
     selIcao[0] = 0; selNorad = 0; wantPathNorad = 0;
+    xSemaphoreTake(mtx, portMAX_DELAY); wantInfoIcao[0] = 0; xSemaphoreGive(mtx);
     return;
   }
-  if (mode == MODE_AIR && y > 380 && y < 440) {
+  if (mode == MODE_AIR && selIcao[0] && y > 384) {   // Tipp ins Infofeld schliesst es
+    selIcao[0] = 0;
+    xSemaphoreTake(mtx, portMAX_DELAY); wantInfoIcao[0] = 0; xSemaphoreGive(mtx);
+    return;
+  }
+  if (mode == MODE_AIR && !selIcao[0] && y > 380 && y < 440) {
     if (x < 80 && rangeIdx > 0) { rangeIdx = rangeIdx - 1; rangeChanged = true; return; }
     if (x > 400 && rangeIdx < (int)(sizeof(RANGES_KM) / sizeof(RANGES_KM[0])) - 1) {
       rangeIdx = rangeIdx + 1; rangeChanged = true; return;
@@ -755,6 +927,7 @@ static void onTap(int x, int y) {
   }
   if (mode == MODE_AIR) {
     if (best >= 0) strlcpy(selIcao, acS[best].icao, sizeof selIcao); else selIcao[0] = 0;
+    xSemaphoreTake(mtx, portMAX_DELAY); strlcpy(wantInfoIcao, selIcao, sizeof wantInfoIcao); xSemaphoreGive(mtx);
   } else {
     selNorad = best >= 0 ? satS[best].norad : 0;
     wantPathNorad = selNorad;
@@ -929,6 +1102,7 @@ void setup() {
   digitalWrite(PIN_BL, HIGH);
   if (!gfx->begin()) Serial.println("Display-Init fehlgeschlagen (PSRAM?)");
   mtx = xSemaphoreCreateMutex();
+  infoCache = (AcInfo *)heap_caps_calloc(MAX_INFO, sizeof(AcInfo), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!touchBegin()) Serial.println("GT911 nicht gefunden");
   loadSettings();
 
