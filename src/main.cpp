@@ -1,0 +1,931 @@
+// =====================================================================
+//  Sky-Radar – Flugzeug- & Satelliten-Radar fuer Guition ESP32-4848S040
+//  Flugzeuge: OpenSky Network (OAuth2-Client oder anonym)
+//  Satelliten: TLE von Celestrak, Bahnberechnung lokal mit SGP4
+//  Bedienung: Kopfzeile antippen = Modus wechseln, Ziel antippen = Details,
+//             -/+ unten = Reichweite (Flugzeugmodus)
+// =====================================================================
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <Wire.h>
+#include <Preferences.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <time.h>
+#include <new>
+#include <Arduino_GFX_Library.h>
+#include <ArduinoJson.h>
+#include <Sgp4.h>
+#include "esp_heap_caps.h"
+#include "config.h"
+
+// ------------------------------------------------------------------ Display
+// Pinbelegung des 4848S040 (ST7701 per SW-SPI initialisiert, Bild ueber RGB-Bus)
+#define PIN_BL 38
+Arduino_DataBus *bus = new Arduino_SWSPI(GFX_NOT_DEFINED /*DC*/, 39 /*CS*/,
+                                         48 /*SCK*/, 47 /*MOSI*/, GFX_NOT_DEFINED /*MISO*/);
+Arduino_ESP32RGBPanel *rgbpanel = new Arduino_ESP32RGBPanel(
+    18 /*DE*/, 17 /*VSYNC*/, 16 /*HSYNC*/, 21 /*PCLK*/,
+    11, 12, 13, 14, 0,        /*R0..R4*/
+    8, 20, 3, 46, 9, 10,      /*G0..G5*/
+    4, 5, 6, 7, 15,           /*B0..B4*/
+    1, 10, 8, 50,             /*hsync pol, front porch, pulse, back porch*/
+    1, 10, 8, 20,             /*vsync pol, front porch, pulse, back porch*/
+    0 /*pclk_active_neg*/, PCLK_HZ);
+Arduino_RGB_Display *panel = new Arduino_RGB_Display(
+    480, 480, rgbpanel, 0 /*rotation*/, true /*auto_flush*/,
+    bus, GFX_NOT_DEFINED /*RST*/, st7701_type9_init_operations, sizeof(st7701_type9_init_operations));
+// Zeichnen in einen PSRAM-Puffer, dann komplett ausgeben -> kein Flackern
+Arduino_Canvas *gfx = new Arduino_Canvas(480, 480, panel);
+
+static const int CX = 240, CY = 246, R = 190;
+
+static inline uint16_t col(int r, int g, int b) {
+  r = constrain(r, 0, 255); g = constrain(g, 0, 255); b = constrain(b, 0, 255);
+  return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+}
+static inline uint16_t colf(int r, int g, int b, float f) { return col(r * f, g * f, b * f); }
+static inline void polar(float bearingDeg, float rad, int &x, int &y) {
+  float a = bearingDeg * DEG_TO_RAD;
+  x = CX + lroundf(rad * sinf(a));
+  y = CY - lroundf(rad * cosf(a));
+}
+
+// ------------------------------------------------------------------ Touch (GT911)
+static uint8_t gtAddr = 0x5D;
+static bool gtWrite(uint16_t reg, uint8_t v) {
+  Wire.beginTransmission(gtAddr);
+  Wire.write(reg >> 8); Wire.write(reg & 0xFF); Wire.write(v);
+  return Wire.endTransmission() == 0;
+}
+static bool gtRead(uint16_t reg, uint8_t *buf, uint8_t len) {
+  Wire.beginTransmission(gtAddr);
+  Wire.write(reg >> 8); Wire.write(reg & 0xFF);
+  if (Wire.endTransmission() != 0) return false;
+  if (Wire.requestFrom(gtAddr, len) != len) return false;
+  for (uint8_t i = 0; i < len; i++) buf[i] = Wire.read();
+  return true;
+}
+static bool touchBegin() {
+  Wire.begin(19 /*SDA*/, 45 /*SCL*/, 400000);
+  for (uint8_t a : {0x5D, 0x14}) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0) { gtAddr = a; return true; }
+  }
+  return false;
+}
+// liefert true, solange ein Finger aufliegt
+static bool touchGet(int &x, int &y) {
+  uint8_t st;
+  if (!gtRead(0x814E, &st, 1) || !(st & 0x80)) return false;
+  bool ok = false;
+  if ((st & 0x0F) > 0) {
+    uint8_t b[5];
+    if (gtRead(0x814F, b, 5)) { x = b[1] | (b[2] << 8); y = b[3] | (b[4] << 8); ok = true; }
+  }
+  gtWrite(0x814E, 0);
+  return ok;
+}
+
+// ------------------------------------------------------------------ Gemeinsame Daten
+struct Aircraft {
+  char icao[7];
+  char callsign[9];
+  char country[22];
+  float eKm, nKm;     // Position relativ zum Standort (Ost/Nord) zum Zeitpunkt tPos
+  float altM;         // <0 = unbekannt
+  float velMs;        // <0 = unbekannt
+  float trackDeg;     // <0 = unbekannt
+  float vrate;
+  bool onGround;
+  uint32_t tPos;
+};
+struct SatView {
+  char name[25];
+  uint32_t norad;
+  float az, el, distKm;
+  bool station;
+};
+struct PathPt { float az, el; };
+
+#define MAX_AC 200
+#define MAX_PATH 40
+
+static SemaphoreHandle_t mtx;
+// vom Netz-Task geschrieben (nur unter mtx)
+static Aircraft acNet[MAX_AC];   static int acNetN = 0;
+static SatView satNet[MAX_SATS]; static int satNetN = 0;
+static PathPt pathNet[MAX_PATH]; static int pathNetN = 0; static uint32_t pathNetNorad = 0;
+static uint32_t acFetchedAt = 0;          // Unixzeit der letzten erfolgreichen Abfrage
+static uint32_t tleLoadedAt = 0;
+static time_t issStart = 0, issEnd = 0; static float issMaxEl = 0; static bool issKnown = false;
+static char statusAir[60] = "warte auf WLAN...";
+static char statusSat[60] = "warte auf Uhrzeit...";
+// Wuensche der Oberflaeche an den Netz-Task
+static volatile int rangeIdx = DEFAULT_RANGE_IDX;
+static volatile bool rangeChanged = false;
+static volatile uint32_t wantPathNorad = 0;
+
+static void setStatus(char *dst, const char *fmt, ...) {
+  char tmp[60];
+  va_list ap; va_start(ap, fmt); vsnprintf(tmp, sizeof tmp, fmt, ap); va_end(ap);
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  strlcpy(dst, tmp, 60);
+  xSemaphoreGive(mtx);
+}
+
+// ------------------------------------------------------------------ Einstellungen (Flash)
+struct Settings {
+  String ssid, pass, osId, osSecret;
+  double lat = 0, lon = 0;
+  int altM = 0;
+};
+static Settings cfg;
+#define HOME_LAT   (cfg.lat)
+#define HOME_LON   (cfg.lon)
+#define HOME_ALT_M (cfg.altM)
+
+static void loadSettings() {
+  Preferences p;
+  p.begin("radar", true);
+  cfg.ssid = p.getString("ssid", "");
+  cfg.pass = p.getString("pass", "");
+  cfg.osId = p.getString("osid", "");
+  cfg.osSecret = p.getString("ossec", "");
+  cfg.lat = p.getDouble("lat", 0);
+  cfg.lon = p.getDouble("lon", 0);
+  cfg.altM = p.getInt("alt", 0);
+  p.end();
+}
+static bool settingsComplete() { return cfg.ssid.length() && (cfg.lat != 0 || cfg.lon != 0); }
+
+static const float KM_PER_DEG_LAT = 110.57f;
+static float kmPerDegLon() { return 111.32f * cosf(HOME_LAT * DEG_TO_RAD); }
+static bool timeValid() { return time(nullptr) > 1700000000; }
+
+// ------------------------------------------------------------------ ArduinoJson im PSRAM
+struct SpiRamAllocator : ArduinoJson::Allocator {
+  void *allocate(size_t n) override { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); }
+  void deallocate(void *p) override { heap_caps_free(p); }
+  void *reallocate(void *p, size_t n) override { return heap_caps_realloc(p, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); }
+};
+static SpiRamAllocator psAlloc;
+
+// ================================================================== OpenSky
+static String osToken;
+static uint32_t osTokenExpMs = 0;
+static bool osHasClient() { return cfg.osId.length() > 0 && cfg.osSecret.length() > 0; }
+
+static String urlEnc(const char *s) {
+  static const char *hex = "0123456789ABCDEF";
+  String o;
+  for (; *s; s++) {
+    char c = *s;
+    if (isalnum((unsigned char)c) || c == '-' || c == '_' || c == '.' || c == '~') o += c;
+    else { o += '%'; o += hex[(c >> 4) & 15]; o += hex[c & 15]; }
+  }
+  return o;
+}
+
+static bool fetchToken() {
+  WiFiClientSecure cli; cli.setInsecure();
+  HTTPClient http;
+  http.setTimeout(15000);
+  if (!http.begin(cli, "https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token"))
+    return false;
+  http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+  String body = "grant_type=client_credentials&client_id=" + urlEnc(cfg.osId.c_str()) +
+                "&client_secret=" + urlEnc(cfg.osSecret.c_str());
+  int code = http.POST(body);
+  if (code != 200) {
+    http.end();
+    setStatus(statusAir, "OpenSky-Login Fehler %d", code);
+    return false;
+  }
+  JsonDocument d(&psAlloc);
+  DeserializationError e = deserializeJson(d, http.getString());
+  http.end();
+  if (e) return false;
+  osToken = d["access_token"] | "";
+  uint32_t exp = d["expires_in"] | 1800;
+  osTokenExpMs = millis() + (exp > 120 ? exp - 60 : exp) * 1000UL;
+  return osToken.length() > 0;
+}
+
+// Rueckgabe: 0 = ok, sonst Wartezeit in Sekunden bis zum naechsten Versuch
+static uint32_t pollOpenSky() {
+  if (osHasClient() && (osToken.isEmpty() || (int32_t)(millis() - osTokenExpMs) > 0)) {
+    if (!fetchToken()) return 120;
+  }
+  int rk = RANGES_KM[rangeIdx];
+  float dLat = rk / KM_PER_DEG_LAT * 1.05f;
+  float dLon = rk / kmPerDegLon() * 1.05f;
+  char url[220];
+  snprintf(url, sizeof url,
+           "https://opensky-network.org/api/states/all?lamin=%.4f&lomin=%.4f&lamax=%.4f&lomax=%.4f",
+           HOME_LAT - dLat, HOME_LON - dLon, HOME_LAT + dLat, HOME_LON + dLon);
+
+  WiFiClientSecure cli; cli.setInsecure();
+  HTTPClient http;
+  http.useHTTP10(true);          // kein chunked encoding -> direktes Stream-Parsen
+  http.setTimeout(15000);
+  if (!http.begin(cli, url)) return 60;
+  if (osToken.length()) http.addHeader("Authorization", "Bearer " + osToken);
+  int code = http.GET();
+  if (code == 401) { http.end(); osToken = ""; setStatus(statusAir, "OpenSky: nicht autorisiert"); return 60; }
+  if (code == 429) { http.end(); setStatus(statusAir, "OpenSky: Tageslimit erreicht"); return 900; }
+  if (code != 200) { http.end(); setStatus(statusAir, "OpenSky Fehler %d", code); return 60; }
+
+  JsonDocument doc(&psAlloc);
+  DeserializationError err = deserializeJson(doc, http.getStream());
+  http.end();
+  if (err) { setStatus(statusAir, "OpenSky JSON: %s", err.c_str()); return 60; }
+
+  static Aircraft tmp[MAX_AC];
+  int n = 0;
+  uint32_t tRef = doc["time"] | (uint32_t)time(nullptr);
+  float kLon = kmPerDegLon();
+  JsonArray states = doc["states"].as<JsonArray>();   // null, wenn keine Flugzeuge
+  for (JsonVariant v : states) {
+    if (n >= MAX_AC) break;
+    JsonArray s = v.as<JsonArray>();
+    if (s.size() < 14) continue;
+    if (s[5].isNull() || s[6].isNull()) continue;
+    Aircraft &a = tmp[n];
+    strlcpy(a.icao, s[0] | "", sizeof a.icao);
+    strlcpy(a.callsign, s[1] | "", sizeof a.callsign);
+    for (int i = strlen(a.callsign) - 1; i >= 0 && a.callsign[i] == ' '; i--) a.callsign[i] = 0;
+    if (!a.callsign[0]) { strlcpy(a.callsign, a.icao, sizeof a.callsign); for (char *p = a.callsign; *p; p++) *p = toupper(*p); }
+    strlcpy(a.country, s[2] | "", sizeof a.country);
+    a.eKm = (s[5].as<float>() - HOME_LON) * kLon;
+    a.nKm = (s[6].as<float>() - HOME_LAT) * KM_PER_DEG_LAT;
+    a.altM = !s[7].isNull() ? s[7].as<float>() : (!s[13].isNull() ? s[13].as<float>() : -1);
+    a.onGround = s[8] | false;
+    a.velMs = s[9].isNull() ? -1 : s[9].as<float>();
+    a.trackDeg = s[10].isNull() ? -1 : s[10].as<float>();
+    a.vrate = s[11].isNull() ? 0 : s[11].as<float>();
+    a.tPos = s[3].isNull() ? tRef : s[3].as<uint32_t>();
+    n++;
+  }
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  memcpy(acNet, tmp, n * sizeof(Aircraft));
+  acNetN = n;
+  acFetchedAt = tRef;
+  statusAir[0] = 0;
+  xSemaphoreGive(mtx);
+  return 0;
+}
+
+// ================================================================== Satelliten
+struct SatSlot { Sgp4 *sgp; char name[25]; uint32_t norad; bool station; };
+static SatSlot slots[MAX_SATS];
+static int slotN = 0;
+
+static void addSat(const String &l0, const String &l1, const String &l2, bool station) {
+  uint32_t norad = l1.substring(2, 7).toInt();
+  for (int i = 0; i < slotN; i++) if (slots[i].norad == norad) return;   // doppelt
+  if (slotN >= MAX_SATS) return;
+  SatSlot &s = slots[slotN];
+  if (!s.sgp) {   // einmalig im PSRAM anlegen, danach wiederverwenden
+    void *mem = heap_caps_malloc(sizeof(Sgp4), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!mem) return;
+    s.sgp = new (mem) Sgp4();
+  }
+  char n[25], a[130], b[130];
+  strlcpy(n, l0.length() ? l0.c_str() : "?", sizeof n);
+  strlcpy(a, l1.c_str(), sizeof a);
+  strlcpy(b, l2.c_str(), sizeof b);
+  s.sgp->site(HOME_LAT, HOME_LON, HOME_ALT_M);
+  if (!s.sgp->init(n, a, b)) return;
+  s.sgp->site(HOME_LAT, HOME_LON, HOME_ALT_M);
+  strlcpy(s.name, n, sizeof s.name);
+  s.norad = norad;
+  s.station = station;
+  slotN++;
+}
+
+static int parseTle(const String &txt, bool station) {
+  int before = slotN, pos = 0, len = txt.length();
+  String l0, l1;
+  while (pos < len) {
+    int e = txt.indexOf('\n', pos);
+    if (e < 0) e = len;
+    String line = txt.substring(pos, e);
+    line.trim();
+    pos = e + 1;
+    if (!line.length()) continue;
+    if (line.length() >= 69 && line[0] == '1' && line[1] == ' ') l1 = line;
+    else if (line.length() >= 69 && line[0] == '2' && line[1] == ' ') {
+      if (l1.length()) addSat(l0, l1, line, station);
+      l1 = "";
+    } else l0 = line;
+  }
+  return slotN - before;
+}
+
+static bool loadTle() {
+  setStatus(statusSat, "lade Bahndaten...");
+  slotN = 0;
+  String groups = TLE_GROUPS;
+  int start = 0;
+  while (start < (int)groups.length()) {
+    int c = groups.indexOf(',', start);
+    if (c < 0) c = groups.length();
+    String g = groups.substring(start, c); g.trim();
+    start = c + 1;
+    if (!g.length()) continue;
+    WiFiClientSecure cli; cli.setInsecure();
+    HTTPClient http;
+    http.useHTTP10(true);
+    http.setTimeout(20000);
+    String url = "https://celestrak.org/NORAD/elements/gp.php?GROUP=" + g + "&FORMAT=tle";
+    if (!http.begin(cli, url)) continue;
+    int code = http.GET();
+    if (code == 200) {
+      String body = http.getString();
+      int n = parseTle(body, g == "stations");
+      Serial.printf("TLE %s: %d Satelliten\n", g.c_str(), n);
+    } else {
+      Serial.printf("TLE %s: HTTP %d\n", g.c_str(), code);
+    }
+    http.end();
+  }
+  if (slotN == 0) { setStatus(statusSat, "Bahndaten-Download fehlgeschlagen"); return false; }
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  tleLoadedAt = time(nullptr);
+  statusSat[0] = 0;
+  xSemaphoreGive(mtx);
+  issKnown = false;
+  return true;
+}
+
+static void computeSats() {
+  static SatView tmp[MAX_SATS];
+  int n = 0;
+  unsigned long now = (unsigned long)time(nullptr);
+  for (int i = 0; i < slotN; i++) {
+    Sgp4 *s = slots[i].sgp;
+    s->findsat(now);
+    if (s->satEl < 0) continue;
+    SatView &v = tmp[n++];
+    strlcpy(v.name, slots[i].name, sizeof v.name);
+    v.norad = slots[i].norad;
+    v.az = s->satAz; v.el = s->satEl; v.distKm = s->satDist;
+    v.station = slots[i].station;
+  }
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  memcpy(satNet, tmp, n * sizeof(SatView));
+  satNetN = n;
+  xSemaphoreGive(mtx);
+}
+
+static SatSlot *findSlot(uint32_t norad) {
+  for (int i = 0; i < slotN; i++) if (slots[i].norad == norad) return &slots[i];
+  return nullptr;
+}
+
+// Bahn des ausgewaehlten Satelliten: 1 min zurueck bis 15 min voraus
+static void computePath(uint32_t norad) {
+  PathPt tmp[MAX_PATH];
+  int n = 0;
+  SatSlot *s = findSlot(norad);
+  if (s) {
+    time_t now = time(nullptr);
+    for (int k = -2; k <= 30 && n < MAX_PATH; k++) {
+      s->sgp->findsat((unsigned long)(now + k * 30));
+      tmp[n++] = {(float)s->sgp->satAz, (float)s->sgp->satEl};
+    }
+  }
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  memcpy(pathNet, tmp, n * sizeof(PathPt));
+  pathNetN = n;
+  pathNetNorad = norad;
+  xSemaphoreGive(mtx);
+}
+
+// Naechster ISS-Ueberflug (grob, 30-s-Raster, bis 12 h voraus)
+static void computeIssPass() {
+  SatSlot *s = findSlot(ISS_NORAD);
+  time_t st = 0, en = 0; float mx = -90; bool in = false, found = false;
+  if (s) {
+    time_t now = time(nullptr);
+    for (time_t t = now; t < now + 12 * 3600; t += 30) {
+      s->sgp->findsat((unsigned long)t);
+      float el = s->sgp->satEl;
+      if (el >= 0) {
+        if (!in) { in = true; st = t; mx = -90; }
+        if (el > mx) mx = el;
+      } else if (in) {
+        if (mx >= ISS_MIN_EL) { en = t; found = true; break; }
+        in = false;
+      }
+    }
+  }
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  issKnown = true;
+  if (found) { issStart = st; issEnd = en; issMaxEl = mx; }
+  else { issStart = 0; issEnd = 0; issMaxEl = 0; }
+  xSemaphoreGive(mtx);
+}
+
+// ================================================================== Netz-Task (Kern 0)
+static void netTask(void *) {
+  uint32_t nextPollMs = 0, nextTleMs = 0, lastSatMs = 0, lastPathMs = 0;
+  uint32_t lastRangePollMs = 0;
+  uint32_t pathFor = 0;
+  for (;;) {
+    if (WiFi.status() != WL_CONNECTED) {
+      setStatus(statusAir, "kein WLAN");
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
+    uint32_t ms = millis();
+
+    // --- Flugzeuge
+    bool rangeReq = rangeChanged && (ms - lastRangePollMs > 5000);
+    if (rangeReq || (int32_t)(ms - nextPollMs) >= 0) {
+      if (rangeReq) { rangeChanged = false; lastRangePollMs = ms; }
+      uint32_t wait = pollOpenSky();
+      uint32_t interval = osHasClient() ?OPENSKY_POLL_S : OPENSKY_POLL_ANON_S;
+      nextPollMs = millis() + 1000UL * (wait ? wait : interval);
+    }
+
+    // --- Satelliten (brauchen gueltige Uhrzeit)
+    if (timeValid()) {
+      if ((int32_t)(millis() - nextTleMs) >= 0) {
+        bool ok = loadTle();
+        nextTleMs = millis() + (ok ? TLE_REFRESH_H * 3600000UL : 30 * 60000UL);
+      }
+      if (slotN > 0) {
+        if (millis() - lastSatMs > 3000) { computeSats(); lastSatMs = millis(); }
+        uint32_t want = wantPathNorad;
+        if (want != pathFor || (want && millis() - lastPathMs > 30000)) {
+          computePath(want); pathFor = want; lastPathMs = millis();
+        }
+        if (!issKnown || (issEnd && time(nullptr) > issEnd)) computeIssPass();
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+}
+
+// ================================================================== Oberflaeche (Kern 1)
+enum Mode { MODE_AIR, MODE_SAT };
+static Mode mode = MODE_AIR;
+static char selIcao[7] = "";
+static uint32_t selNorad = 0;
+
+// Momentaufnahmen fuer das Zeichnen
+static Aircraft acS[MAX_AC]; static int acSN = 0; static uint32_t acSAt = 0;
+static SatView satS[MAX_SATS]; static int satSN = 0;
+static PathPt pathS[MAX_PATH]; static int pathSN = 0; static uint32_t pathSNorad = 0;
+static time_t issS = 0; static float issMaxS = 0; static bool issKnownS = false;
+static uint32_t tleAtS = 0;
+static char stAirS[60], stSatS[60];
+// Bildschirmpositionen fuer Touch-Treffer
+static int16_t hitX[MAX_SATS > MAX_AC ? MAX_SATS : MAX_AC], hitY[MAX_SATS > MAX_AC ? MAX_SATS : MAX_AC];
+static int hitN = 0;
+
+static void snapshot() {
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  memcpy(acS, acNet, acNetN * sizeof(Aircraft)); acSN = acNetN; acSAt = acFetchedAt;
+  memcpy(satS, satNet, satNetN * sizeof(SatView)); satSN = satNetN;
+  memcpy(pathS, pathNet, pathNetN * sizeof(PathPt)); pathSN = pathNetN; pathSNorad = pathNetNorad;
+  issS = issStart; issMaxS = issMaxEl; issKnownS = issKnown;
+  tleAtS = tleLoadedAt;
+  strlcpy(stAirS, statusAir, sizeof stAirS);
+  strlcpy(stSatS, statusSat, sizeof stSatS);
+  xSemaphoreGive(mtx);
+}
+
+static void text(int x, int y, int size, uint16_t c, const char *s) {
+  gfx->setTextSize(size); gfx->setTextColor(c); gfx->setCursor(x, y); gfx->print(s);
+}
+static void textRight(int xr, int y, int size, uint16_t c, const char *s) {
+  text(xr - strlen(s) * 6 * size, y, size, c, s);
+}
+
+static void drawSweep(float ang, int r, int g, int b) {
+  const int N = 14; const float span = 42.0f;
+  for (int i = N - 1; i >= 0; i--) {
+    float a0 = ang - span * (i + 1) / N, a1 = ang - span * i / N + 0.6f;
+    int x0, y0, x1, y1;
+    polar(a0, R, x0, y0); polar(a1, R, x1, y1);
+    gfx->fillTriangle(CX, CY, x0, y0, x1, y1, colf(r, g, b, 0.38f * (1.0f - (float)i / N)));
+  }
+  int x, y; polar(ang, R, x, y);
+  gfx->drawLine(CX, CY, x, y, col(r, g, b));
+}
+
+static void drawCompass(uint16_t c) {
+  const char *lbl[] = {"N", "E", "S", "W"};
+  for (int i = 0; i < 4; i++) {
+    int x, y; polar(i * 90, R + 12, x, y);
+    text(x - 5, y - 7, 2, c, lbl[i]);
+  }
+}
+
+static void drawClock() {
+  if (!timeValid()) return;
+  time_t now = time(nullptr); struct tm lt; localtime_r(&now, &lt);
+  char buf[8]; snprintf(buf, sizeof buf, "%02d:%02d", lt.tm_hour, lt.tm_min);
+  textRight(470, 8, 2, col(200, 200, 200), buf);
+}
+
+static float sweepAngle() { return (millis() % 4000) * 360.0f / 4000.0f; }
+
+// ------------------------------------------------------------------ Flugzeuge
+static void drawAir() {
+  const uint16_t dim = col(0, 70, 25), grid = col(0, 110, 40);
+  float sw = sweepAngle();
+  int rk = RANGES_KM[rangeIdx];
+  float pxPerKm = (float)R / rk;
+
+  drawSweep(sw, 40, 255, 90);
+  for (int i = 1; i <= 4; i++) gfx->drawCircle(CX, CY, R * i / 4, i == 4 ? grid : dim);
+  gfx->drawFastHLine(CX - R, CY, 2 * R, dim);
+  gfx->drawFastVLine(CX, CY - R, 2 * R, dim);
+  for (int i = 1; i <= 3; i++) {
+    char b[8]; snprintf(b, sizeof b, "%g", rk * i / 4.0f);
+    int x, y; polar(45, R * i / 4.0f, x, y);
+    text(x + 3, y - 10, 1, grid, b);
+  }
+  drawCompass(grid);
+  gfx->drawFastHLine(CX - 4, CY, 9, col(255, 255, 255));
+  gfx->drawFastVLine(CX, CY - 4, 9, col(255, 255, 255));
+
+  uint32_t now = timeValid() ? (uint32_t)time(nullptr) : 0;
+  hitN = 0;
+  int selIdx = -1;
+  for (int i = 0; i < acSN; i++) {
+    Aircraft &a = acS[i];
+    float e = a.eKm, n = a.nKm;
+    if (now && a.velMs > 0 && a.trackDeg >= 0) {          // Position bis jetzt fortschreiben
+      float dt = constrain((int32_t)(now - a.tPos), 0, 90);
+      float d = a.velMs * dt / 1000.0f;
+      e += d * sinf(a.trackDeg * DEG_TO_RAD);
+      n += d * cosf(a.trackDeg * DEG_TO_RAD);
+    }
+    float dist = sqrtf(e * e + n * n);
+    hitX[i] = -999; hitY[i] = -999; hitN = i + 1;
+    if (dist > rk) continue;
+    int x = CX + lroundf(e * pxPerKm), y = CY - lroundf(n * pxPerKm);
+    hitX[i] = x; hitY[i] = y;
+
+    float brg = atan2f(e, n) * RAD_TO_DEG; if (brg < 0) brg += 360;
+    float since = fmodf(sw - brg + 720.0f, 360.0f);       // Grad seit dem Sweep
+    float f = 1.0f - 0.7f * since / 360.0f;
+    bool sel = selIcao[0] && strcmp(a.icao, selIcao) == 0;
+    if (sel) selIdx = i;
+    uint16_t c = sel ? col(255, 255, 255) : (a.onGround ? colf(160, 160, 160, f) : colf(60, 255, 100, f));
+
+    if (a.trackDeg >= 0 && !a.onGround) {
+      float t = a.trackDeg;
+      int x0, y0, x1, y1, x2, y2;
+      x0 = x + lroundf(8 * sinf(t * DEG_TO_RAD));          y0 = y - lroundf(8 * cosf(t * DEG_TO_RAD));
+      x1 = x + lroundf(5 * sinf((t + 140) * DEG_TO_RAD));  y1 = y - lroundf(5 * cosf((t + 140) * DEG_TO_RAD));
+      x2 = x + lroundf(5 * sinf((t - 140) * DEG_TO_RAD));  y2 = y - lroundf(5 * cosf((t - 140) * DEG_TO_RAD));
+      gfx->fillTriangle(x0, y0, x1, y1, x2, y2, c);
+      if (a.velMs > 0) {   // Vektor: Strecke der naechsten 60 s
+        float d = a.velMs * 60 / 1000.0f * pxPerKm;
+        gfx->drawLine(x, y, x + lroundf(d * sinf(t * DEG_TO_RAD)), y - lroundf(d * cosf(t * DEG_TO_RAD)), colf(60, 255, 100, f * 0.6f));
+      }
+    } else {
+      gfx->fillCircle(x, y, 3, c);
+    }
+    if (sel) gfx->drawCircle(x, y, 13, col(255, 255, 255));
+
+    char l2[10];
+    if (a.onGround) strcpy(l2, "GND");
+    else if (a.altM >= 0) snprintf(l2, sizeof l2, "FL%03d", (int)lroundf(a.altM * 3.28084f / 100));
+    else l2[0] = 0;
+    text(x + 9, y - 9, 1, sel ? col(255, 255, 255) : colf(150, 255, 170, f), a.callsign);
+    text(x + 9, y, 1, sel ? col(220, 220, 220) : colf(80, 190, 110, f), l2);
+  }
+
+  // Kopfzeile
+  char buf[64];
+  snprintf(buf, sizeof buf, "FLUGZEUGE %d", acSN);
+  text(10, 8, 2, col(60, 255, 100), buf);
+  drawClock();
+  if (stAirS[0]) text(10, 30, 1, col(255, 170, 60), stAirS);
+  else if (acSAt && now) { snprintf(buf, sizeof buf, "OpenSky vor %lu s", (unsigned long)(now - acSAt)); text(10, 30, 1, grid, buf); }
+  textRight(470, 30, 1, grid, "Kopfzeile tippen: SAT");
+
+  // Reichweite
+  snprintf(buf, sizeof buf, "%dkm", rk);
+  text(10, 368, 2, col(60, 255, 100), buf);
+  gfx->drawRoundRect(8, 392, 56, 40, 6, grid);   text(28, 401, 3, col(60, 255, 100), "-");
+  gfx->drawRoundRect(416, 392, 56, 40, 6, grid); text(436, 401, 3, col(60, 255, 100), "+");
+
+  // Fusszeile
+  if (selIdx >= 0) {
+    Aircraft &a = acS[selIdx];
+    float dist = sqrtf(a.eKm * a.eKm + a.nKm * a.nKm);
+    text(10, 446, 2, col(255, 255, 255), a.callsign);
+    char alt[16];
+    if (a.onGround) strcpy(alt, "am Boden");
+    else if (a.altM >= 0) snprintf(alt, sizeof alt, "%d m", (int)a.altM);
+    else strcpy(alt, "? m");
+    snprintf(buf, sizeof buf, "%s  %d km/h  Kurs %d", alt,
+             a.velMs >= 0 ? (int)(a.velMs * 3.6f) : 0, a.trackDeg >= 0 ? (int)a.trackDeg : 0);
+    text(130, 446, 1, col(220, 220, 220), buf);
+    const char *vs = a.vrate > 1 ? "steigt" : (a.vrate < -1 ? "sinkt" : "level");
+    snprintf(buf, sizeof buf, "%.0f km entfernt  %s  %s", dist, vs, a.country);
+    text(130, 460, 1, col(170, 170, 170), buf);
+  } else {
+    snprintf(buf, sizeof buf, "Flugzeug antippen  |  Einstellungen: http://%s", WiFi.localIP().toString().c_str());
+    text(10, 452, 1, grid, buf);
+  }
+}
+
+// ------------------------------------------------------------------ Satelliten
+static inline float elRad(float el) { return R * (90.0f - el) / 90.0f; }
+
+static void drawSat() {
+  const uint16_t dim = col(20, 50, 90), grid = col(50, 110, 170);
+  drawSweep(sweepAngle() * 0.5f, 60, 140, 255);
+  gfx->drawCircle(CX, CY, R, grid);
+  gfx->drawCircle(CX, CY, lroundf(elRad(30)), dim);
+  gfx->drawCircle(CX, CY, lroundf(elRad(60)), dim);
+  gfx->drawFastHLine(CX - R, CY, 2 * R, dim);
+  gfx->drawFastVLine(CX, CY - R, 2 * R, dim);
+  { int x, y; polar(45, elRad(30), x, y); text(x + 3, y - 10, 1, grid, "30");
+    polar(45, elRad(60), x, y); text(x + 3, y - 10, 1, grid, "60"); }
+  drawCompass(grid);
+
+  // Bahn des gewaehlten Satelliten
+  if (selNorad && pathSNorad == selNorad) {
+    for (int i = 1; i < pathSN; i++) {
+      if (pathS[i - 1].el < 0 || pathS[i].el < 0) continue;
+      int x0, y0, x1, y1;
+      polar(pathS[i - 1].az, elRad(pathS[i - 1].el), x0, y0);
+      polar(pathS[i].az, elRad(pathS[i].el), x1, y1);
+      gfx->drawLine(x0, y0, x1, y1, col(200, 170, 60));
+    }
+  }
+
+  hitN = satSN;
+  int selIdx = -1;
+  for (int i = 0; i < satSN; i++) {
+    SatView &s = satS[i];
+    int x, y; polar(s.az, elRad(s.el), x, y);
+    hitX[i] = x; hitY[i] = y;
+    bool sel = selNorad == s.norad;
+    if (sel) selIdx = i;
+    uint16_t c = sel ? col(255, 255, 255) : (s.station ? col(255, 210, 60) : col(80, 200, 255));
+    gfx->fillCircle(x, y, s.station ? 4 : 3, c);
+    if (sel) gfx->drawCircle(x, y, 12, col(255, 255, 255));
+    if (sel || s.station || s.el > 25) {
+      char nm[13]; strlcpy(nm, s.name, sizeof nm);
+      text(x + 7, y - 4, 1, sel ? col(255, 255, 255) : colf(150, 200, 255, s.station ? 1.0f : 0.7f), nm);
+    }
+  }
+
+  // Kopfzeile
+  char buf[64];
+  snprintf(buf, sizeof buf, "SATELLITEN %d", satSN);
+  text(10, 8, 2, col(80, 200, 255), buf);
+  drawClock();
+  if (stSatS[0]) text(10, 30, 1, col(255, 170, 60), stSatS);
+  else {
+    bool issUp = false;
+    for (int i = 0; i < satSN; i++) if (satS[i].norad == ISS_NORAD) issUp = true;
+    if (issUp) text(10, 30, 1, col(255, 210, 60), "ISS ist jetzt ueber dem Horizont!");
+    else if (issKnownS && issS) {
+      struct tm lt; localtime_r(&issS, &lt);
+      snprintf(buf, sizeof buf, "ISS naechster Ueberflug %02d:%02d, max %d Grad", lt.tm_hour, lt.tm_min, (int)issMaxS);
+      text(10, 30, 1, col(255, 210, 60), buf);
+    } else if (issKnownS) text(10, 30, 1, grid, "ISS: kein guter Ueberflug in 12 h");
+  }
+  textRight(470, 44, 1, grid, "tippen: FLUG");
+
+  // Fusszeile
+  if (selIdx >= 0) {
+    SatView &s = satS[selIdx];
+    char nm[19]; strlcpy(nm, s.name, sizeof nm);
+    text(10, 446, 2, col(255, 255, 255), nm);
+    snprintf(buf, sizeof buf, "Azimut %d  Hoehe %d Grad  %d km", (int)s.az, (int)s.el, (int)s.distKm);
+    text(10, 466, 1, col(220, 220, 220), buf);
+  } else if (tleAtS) {
+    time_t t = tleAtS; struct tm lt; localtime_r(&t, &lt);
+    snprintf(buf, sizeof buf, "Satellit antippen  |  Bahndaten von %02d:%02d", lt.tm_hour, lt.tm_min);
+    text(10, 452, 1, grid, buf);
+  }
+}
+
+// ------------------------------------------------------------------ Touch-Logik
+static void onTap(int x, int y) {
+  if (y < 52) {                                   // Kopfzeile: Modus wechseln
+    mode = mode == MODE_AIR ? MODE_SAT : MODE_AIR;
+    selIcao[0] = 0; selNorad = 0; wantPathNorad = 0;
+    return;
+  }
+  if (mode == MODE_AIR && y > 380 && y < 440) {
+    if (x < 80 && rangeIdx > 0) { rangeIdx = rangeIdx - 1; rangeChanged = true; return; }
+    if (x > 400 && rangeIdx < (int)(sizeof(RANGES_KM) / sizeof(RANGES_KM[0])) - 1) {
+      rangeIdx = rangeIdx + 1; rangeChanged = true; return;
+    }
+  }
+  int best = -1; long bestD = 30L * 30L;
+  for (int i = 0; i < hitN; i++) {
+    long dx = hitX[i] - x, dy = hitY[i] - y, d = dx * dx + dy * dy;
+    if (d < bestD) { bestD = d; best = i; }
+  }
+  if (mode == MODE_AIR) {
+    if (best >= 0) strlcpy(selIcao, acS[best].icao, sizeof selIcao); else selIcao[0] = 0;
+  } else {
+    selNorad = best >= 0 ? satS[best].norad : 0;
+    wantPathNorad = selNorad;
+  }
+}
+
+static void handleTouch() {
+  static bool down = false;
+  static uint32_t lastTap = 0;
+  int x, y;
+  bool now = touchGet(x, y);
+  if (now && !down && millis() - lastTap > 250) { onTap(x, y); lastTap = millis(); }
+  down = now;
+}
+
+// ================================================================== Einstellungs-Webseite
+static WebServer web(80);
+static DNSServer dns;
+static bool portalMode = false;
+static String scanOptions;
+static uint32_t portalStartMs = 0;
+
+static String esc(const String &s) {
+  String o;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '&') o += "&amp;";
+    else if (c == '<') o += "&lt;";
+    else if (c == '>') o += "&gt;";
+    else if (c == '"') o += "&quot;";
+    else o += c;
+  }
+  return o;
+}
+
+static void handleRoot() {
+  String h = F("<!DOCTYPE html><html lang=de><head><meta charset=utf-8>"
+               "<meta name=viewport content='width=device-width,initial-scale=1'><title>Sky-Radar</title><style>"
+               "body{font-family:sans-serif;max-width:480px;margin:20px auto;padding:0 14px;background:#0b1410;color:#dfe}"
+               "h1{color:#4f8}label{display:block;margin-top:16px;font-weight:bold}"
+               "input{width:100%;box-sizing:border-box;padding:10px;font-size:16px;margin-top:4px;border-radius:6px;border:1px solid #385}"
+               "small{color:#9b9;display:block;margin-top:4px}"
+               "button{margin-top:24px;width:100%;padding:14px;font-size:18px;background:#2a6;color:#fff;border:0;border-radius:8px}"
+               "</style></head><body><h1>Sky-Radar</h1><form method=post action=/save>");
+  h += "<label>WLAN-Name</label><input name=ssid list=nets required value=\"" + esc(cfg.ssid) + "\">";
+  h += "<datalist id=nets>" + scanOptions + "</datalist>";
+  h += "<label>WLAN-Passwort</label><input name=pass type=password";
+  if (cfg.pass.length()) h += " placeholder=\"(leer lassen = unverändert)\"";
+  h += ">";
+  String pos = (cfg.lat != 0 || cfg.lon != 0) ? String(cfg.lat, 5) + ", " + String(cfg.lon, 5) : String();
+  h += "<label>Standort (Breite, Länge)</label><input name=pos required placeholder=\"48.13720, 11.57560\" value=\"" + pos + "\">";
+  h += "<small>Google Maps: Rechtsklick auf dein Haus, dann oben auf die Zahlen tippen – sie sind dann kopiert.</small>";
+  h += "<label>Höhe über Meer (m)</label><input name=alt type=number value=\"" + String(cfg.altM) + "\">";
+  h += "<label>OpenSky client_id</label><input name=osid autocapitalize=off value=\"" + esc(cfg.osId) + "\">";
+  h += "<small>opensky-network.org → Account → API Client anlegen. Leer lassen = anonym, dann nur alle 4 Minuten neue Daten.</small>";
+  h += "<label>OpenSky client_secret</label><input name=ossec type=password autocapitalize=off";
+  if (cfg.osSecret.length()) h += " placeholder=\"(leer lassen = unverändert)\"";
+  h += "><button>Speichern &amp; neu starten</button></form></body></html>";
+  web.send(200, "text/html; charset=utf-8", h);
+}
+
+static void handleSave() {
+  Preferences p;
+  p.begin("radar", false);
+  String ssid = web.arg("ssid"); ssid.trim();
+  if (web.arg("pass").length() || ssid != cfg.ssid) p.putString("pass", web.arg("pass"));
+  p.putString("ssid", ssid);
+  String pos = web.arg("pos");
+  pos.replace(";", ",");
+  int c = pos.indexOf(',');
+  if (c > 0) {
+    p.putDouble("lat", pos.substring(0, c).toDouble());
+    p.putDouble("lon", pos.substring(c + 1).toDouble());
+  }
+  p.putInt("alt", web.arg("alt").toInt());
+  String osid = web.arg("osid"); osid.trim();
+  p.putString("osid", osid);
+  if (!osid.length()) p.putString("ossec", "");
+  else if (web.arg("ossec").length()) { String s = web.arg("ossec"); s.trim(); p.putString("ossec", s); }
+  p.end();
+  web.send(200, "text/html; charset=utf-8",
+           "<meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+           "<body style='font-family:sans-serif;background:#0b1410;color:#dfe;padding:20px'>"
+           "<h2>Gespeichert ✓</h2><p>Das Radar startet neu und verbindet sich mit deinem WLAN. "
+           "Du kannst diese Seite schließen.</p>");
+  delay(1500);
+  ESP.restart();
+}
+
+static void handleNotFound() {
+  if (portalMode) {   // Handy-Erkennung fuer Anmeldeseiten -> auf Formular umleiten
+    web.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/", true);
+    web.send(302, "text/plain", "");
+  } else {
+    web.send(404, "text/plain", "nicht gefunden");
+  }
+}
+
+static void startPortal() {
+  portalMode = true;
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_AP_STA);
+  int n = WiFi.scanNetworks();
+  for (int i = 0; i < n; i++) scanOptions += "<option value=\"" + esc(WiFi.SSID(i)) + "\">";
+  WiFi.softAP(SETUP_AP_NAME);
+  delay(200);
+  dns.start(53, "*", WiFi.softAPIP());
+  portalStartMs = millis();
+}
+
+static void drawSetupScreen(const char *problem) {
+  const uint16_t g = col(60, 255, 100), w = col(230, 230, 230), d = col(150, 170, 160);
+  gfx->fillScreen(BLACK);
+  text(30, 40, 3, g, "SKY-RADAR");
+  text(30, 76, 2, d, "Einrichtung");
+  int y = 130;
+  if (problem && problem[0]) { text(30, y, 1, col(255, 170, 60), problem); y += 24; }
+  text(30, y, 2, w, "1. Mit dem Handy ins WLAN:"); y += 28;
+  text(54, y, 2, g, SETUP_AP_NAME); y += 44;
+  text(30, y, 2, w, "2. Die Einstellungsseite"); y += 24;
+  text(54, y, 2, w, "oeffnet sich. Falls nicht:"); y += 28;
+  text(54, y, 2, g, "http://192.168.4.1"); y += 44;
+  text(30, y, 2, w, "3. WLAN, Standort und"); y += 24;
+  text(54, y, 2, w, "OpenSky eintragen,"); y += 24;
+  text(54, y, 2, w, "Speichern tippen."); y += 24;
+  gfx->flush();
+}
+
+// ================================================================== Setup / Loop
+static void splash(const char *line) {
+  gfx->fillScreen(BLACK);
+  text(150, 200, 3, col(60, 255, 100), "SKY-RADAR");
+  text(240 - strlen(line) * 6, 250, 2, col(180, 180, 180), line);
+  gfx->flush();
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_BL, OUTPUT);
+  digitalWrite(PIN_BL, HIGH);
+  if (!gfx->begin()) Serial.println("Display-Init fehlgeschlagen (PSRAM?)");
+  mtx = xSemaphoreCreateMutex();
+  if (!touchBegin()) Serial.println("GT911 nicht gefunden");
+  loadSettings();
+
+  web.on("/", HTTP_GET, handleRoot);
+  web.on("/save", HTTP_POST, handleSave);
+  web.onNotFound(handleNotFound);
+
+  if (!settingsComplete()) {
+    startPortal();
+    web.begin();
+    drawSetupScreen("");
+    return;
+  }
+
+  splash("Verbinde WLAN...");
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 25000) delay(200);
+  if (WiFi.status() != WL_CONNECTED) {
+    startPortal();
+    web.begin();
+    String msg = "WLAN \"" + cfg.ssid + "\" nicht erreichbar - neuer Versuch in 5 min";
+    drawSetupScreen(msg.c_str());
+    return;
+  }
+  splash("WLAN ok, hole Daten...");
+  configTzTime(TZ_INFO, "pool.ntp.org", "time.cloudflare.com");
+  web.begin();
+  xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
+}
+
+void loop() {
+  web.handleClient();
+  if (portalMode) {
+    dns.processNextRequest();
+    // war schon eingerichtet und nur das WLAN weg? Dann spaeter neu versuchen.
+    if (settingsComplete() && millis() - portalStartMs > 300000) ESP.restart();
+    delay(5);
+    return;
+  }
+  handleTouch();
+  static uint32_t lastFrame = 0;
+  if (millis() - lastFrame < 50) { delay(2); return; }   // ca. 20 fps
+  lastFrame = millis();
+  snapshot();
+  gfx->fillScreen(BLACK);
+  if (mode == MODE_AIR) drawAir(); else drawSat();
+  gfx->flush();
+}

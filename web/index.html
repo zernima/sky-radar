@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sky-Radar installieren</title>
+<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, sans-serif; background: #08110d; color: #dcebe2; margin: 0; }
+  main { max-width: 620px; margin: 0 auto; padding: 40px 20px 60px; }
+  h1 { color: #4cff86; font-size: 2.2rem; margin: 0 0 6px; letter-spacing: .04em; }
+  .sub { color: #8fb39d; margin: 0 0 32px; }
+  ol { padding-left: 1.3em; line-height: 1.6; }
+  li { margin-bottom: 14px; }
+  .box { background: #0f1d16; border: 1px solid #1f4a30; border-radius: 12px; padding: 22px; margin: 28px 0; text-align: center; }
+  esp-web-install-button button[slot="activate"] {
+    font-size: 1.15rem; padding: 14px 28px; border: 0; border-radius: 10px;
+    background: #22a95a; color: #fff; cursor: pointer;
+  }
+  .warn { color: #ffb45c; }
+  code { background: #13261b; padding: 2px 6px; border-radius: 4px; }
+  small { color: #8fb39d; }
+</style>
+</head>
+<body>
+<main>
+  <h1>SKY-RADAR</h1>
+  <p class="sub">Flugzeug- &amp; Satelliten-Radar für das Guition ESP32-4848S040 (4", 480×480)</p>
+
+  <ol>
+    <li>Panel per <b>USB-C-Datenkabel</b> an den Computer stecken.
+      <span class="warn">Bei der Relais-Version: vorher die 230&nbsp;V abschalten bzw. das Panel ausbauen.</span></li>
+    <li>Unten auf <b>Installieren</b> klicken, den Anschluss auswählen (meist „USB JTAG/serial debug unit“) und das Löschen des Geräts bestätigen.</li>
+    <li>Nach etwa einer Minute startet das Panel neu und zeigt die Einrichtung.</li>
+    <li>Mit dem Handy ins WLAN <code>Sky-Radar-Setup</code> gehen. Die Einstellungsseite öffnet sich, sonst <code>http://192.168.4.1</code> aufrufen. WLAN, Standort und OpenSky-Zugang eintragen, speichern – fertig.</li>
+  </ol>
+
+  <div class="box">
+    <esp-web-install-button manifest="manifest.json">
+      <button slot="activate">Installieren</button>
+      <span slot="unsupported">Dieser Browser kann nicht flashen. Bitte <b>Chrome</b> oder <b>Edge</b> am Computer verwenden.</span>
+      <span slot="not-allowed">Die Seite muss über https geöffnet werden.</span>
+    </esp-web-install-button>
+  </div>
+
+  <p><small>Wird kein Anschluss angezeigt: anderes Kabel probieren (reine Ladekabel gehen nicht).
+  Klappt die Verbindung nicht: Kabel ab, BOOT-Taste gedrückt halten, Kabel wieder anstecken, Taste loslassen und erneut auf Installieren klicken.<br><br>
+  Zurück zu Tessera: einfach den Tessera-Assistenten in Home Assistant erneut ausführen.<br>
+  Einstellungen später ändern: die Adresse aufrufen, die unten auf dem Radar angezeigt wird.</small></p>
+</main>
+</body>
+</html>
