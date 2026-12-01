@@ -33,7 +33,9 @@ Arduino_ESP32RGBPanel *rgbpanel = new Arduino_ESP32RGBPanel(
     4, 5, 6, 7, 15,           /*B0..B4*/
     1, 10, 8, 50,             /*hsync pol, front porch, pulse, back porch*/
     1, 10, 8, 20,             /*vsync pol, front porch, pulse, back porch*/
-    0 /*pclk_active_neg*/, PCLK_HZ);
+    0 /*pclk_active_neg*/, PCLK_HZ, false /*useBigEndian*/,
+    0 /*de_idle_high*/, 0 /*pclk_idle_high*/,
+    480 * 10 /*bounce_buffer_size_px: Puffer im internen RAM gegen Bildwackeln*/);
 Arduino_RGB_Display *panel = new Arduino_RGB_Display(
     480, 480, rgbpanel, 0 /*rotation*/, true /*auto_flush*/,
     bus, GFX_NOT_DEFINED /*RST*/, st7701_type9_init_operations, sizeof(st7701_type9_init_operations));
@@ -201,7 +203,10 @@ static bool fetchToken() {
   int code = http.POST(body);
   if (code != 200) {
     http.end();
-    setStatus(statusAir, "OpenSky-Login Fehler %d", code);
+    if (code == 400 || code == 401)
+      setStatus(statusAir, "OpenSky: client_id/secret falsch (%d)", code);
+    else
+      setStatus(statusAir, "OpenSky-Login Fehler %d", code);
     return false;
   }
   JsonDocument d(&psAlloc);
@@ -922,7 +927,7 @@ void loop() {
   }
   handleTouch();
   static uint32_t lastFrame = 0;
-  if (millis() - lastFrame < 50) { delay(2); return; }   // ca. 20 fps
+  if (millis() - lastFrame < 80) { delay(2); return; }   // ca. 12 fps, entlastet den PSRAM
   lastFrame = millis();
   snapshot();
   gfx->fillScreen(0x0000);
