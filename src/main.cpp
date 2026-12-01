@@ -16,6 +16,7 @@
 #include <time.h>
 #include <new>
 #include <Arduino_GFX_Library.h>
+#include <U8g2lib.h>   // nur fuer die Schriftarten
 #include <ArduinoJson.h>
 #include <Sgp4.h>
 #include "esp_heap_caps.h"
@@ -42,7 +43,7 @@ Arduino_RGB_Display *panel = new Arduino_RGB_Display(
 // Zeichnen in einen PSRAM-Puffer, dann komplett ausgeben -> kein Flackern
 Arduino_Canvas *gfx = new Arduino_Canvas(480, 480, panel);
 
-static const int CX = 240, CY = 246, R = 190;
+static const int CX = 240, CY = 246, R = 182;
 
 static inline uint16_t col(int r, int g, int b) {
   r = constrain(r, 0, 255); g = constrain(g, 0, 255); b = constrain(b, 0, 255);
@@ -665,61 +666,149 @@ static void snapshot() {
   xSemaphoreGive(mtx);
 }
 
-static void text(int x, int y, int size, uint16_t c, const char *s) {
-  gfx->setTextSize(size); gfx->setTextColor(c); gfx->setCursor(x, y); gfx->print(s);
-}
-static void textRight(int xr, int y, int size, uint16_t c, const char *s) {
-  text(xr - strlen(s) * 6 * size, y, size, c, s);
+// ------------------------------------------------------------------ Stil: Farben & Schriften
+static uint16_t C_BG, C_DISC_AIR, C_DISC_SAT, C_CARD, C_BORDER, C_RING, C_RING_DIM,
+    C_GREEN, C_CYAN, C_BLUE, C_ORANGE, C_YELLOW, C_TXT, C_DIM, C_BTN, C_BTN_OFF, C_RING_SAT, C_RING_SAT_DIM;
+
+static void initColors() {
+  C_BG = col(12, 19, 25);
+  C_DISC_AIR = col(9, 25, 24);
+  C_DISC_SAT = col(9, 18, 32);
+  C_CARD = col(21, 33, 43);
+  C_BORDER = col(40, 64, 78);
+  C_RING = col(46, 190, 130);
+  C_RING_DIM = col(28, 95, 72);
+  C_RING_SAT = col(60, 150, 230);
+  C_RING_SAT_DIM = col(32, 70, 115);
+  C_GREEN = col(80, 240, 140);
+  C_CYAN = col(95, 225, 205);
+  C_BLUE = col(50, 175, 255);
+  C_ORANGE = col(255, 145, 95);
+  C_YELLOW = col(255, 205, 60);
+  C_TXT = col(226, 236, 240);
+  C_DIM = col(128, 150, 160);
+  C_BTN = col(28, 150, 235);
+  C_BTN_OFF = col(34, 52, 66);
 }
 
-static void drawSweep(float ang, int r, int g, int b) {
-  const int N = 14; const float span = 42.0f;
-  for (int i = N - 1; i >= 0; i--) {
-    float a0 = ang - span * (i + 1) / N, a1 = ang - span * i / N + 0.6f;
-    int x0, y0, x1, y1;
-    polar(a0, R, x0, y0); polar(a1, R, x1, y1);
-    gfx->fillTriangle(CX, CY, x0, y0, x1, y1, colf(r, g, b, 0.38f * (1.0f - (float)i / N)));
-  }
-  int x, y; polar(ang, R, x, y);
-  gfx->drawLine(CX, CY, x, y, col(r, g, b));
+#define F_TITLE u8g2_font_helvB18_tf
+#define F_BIG   u8g2_font_helvB14_tf
+#define F_MED   u8g2_font_helvB10_tf
+#define F_TXT   u8g2_font_helvR10_tf
+#define F_SMALL u8g2_font_helvR08_tf
+
+enum Align { AL_L, AL_C, AL_R };
+
+static int textW(const uint8_t *f, const char *s) {
+  gfx->setFont(f);
+  int16_t x1, y1; uint16_t w, h;
+  gfx->getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
+  return w;
+}
+// y = Grundlinie der Schrift
+static void txt(int x, int y, const uint8_t *f, uint16_t c, const char *s, Align a = AL_L) {
+  if (a != AL_L) { int w = textW(f, s); x -= (a == AL_C ? w / 2 : w); }
+  gfx->setFont(f);
+  gfx->setTextSize(1);
+  gfx->setTextColor(c);
+  gfx->setCursor(x, y);
+  gfx->print(s);
+}
+// Text auf maximale Breite kuerzen
+static void txtFit(int x, int y, const uint8_t *f, uint16_t c, const char *s, int maxW) {
+  char b[48]; strlcpy(b, s, sizeof b);
+  while (strlen(b) > 1 && textW(f, b) > maxW) b[strlen(b) - 1] = 0;
+  txt(x, y, f, c, b);
 }
 
-static void drawCompass(uint16_t c) {
-  const char *lbl[] = {"N", "E", "S", "W"};
-  for (int i = 0; i < 4; i++) {
-    int x, y; polar(i * 90, R + 12, x, y);
-    text(x - 5, y - 7, 2, c, lbl[i]);
-  }
+static void card(int x, int y, int w, int h) {
+  gfx->fillRoundRect(x, y, w, h, 12, C_CARD);
+  gfx->drawRoundRect(x, y, w, h, 12, C_BORDER);
+}
+static void button(int x, int y, int w, int h, const char *label, bool on) {
+  gfx->fillRoundRect(x, y, w, h, 10, on ? C_BTN : C_BTN_OFF);
+  txt(x + w / 2, y + h / 2 + 6, F_BIG, on ? col(255, 255, 255) : C_DIM, label, AL_C);
 }
 
-static void drawClock() {
-  if (!timeValid()) return;
-  time_t now = time(nullptr); struct tm lt; localtime_r(&now, &lt);
-  char buf[8]; snprintf(buf, sizeof buf, "%02d:%02d", lt.tm_hour, lt.tm_min);
-  textRight(470, 8, 2, col(200, 200, 200), buf);
-}
+static bool showLabels = true;
+
+// Layout
+static const int TOP_H = 50;           // Kopfleiste
+static const int BAR_Y = 438;          // Bedienleiste unten
+static const int CARD_Y = 282;         // Infokarte (bei Auswahl)
 
 static float sweepAngle() { return (millis() % 4000) * 360.0f / 4000.0f; }
 
+static void drawSweepLines(float ang, int r, int g, int b) {
+  const int N = 18;
+  for (int i = N - 1; i >= 1; i--) {
+    int x, y; polar(ang - i * 2.2f, R - 1, x, y);
+    gfx->drawLine(CX, CY, x, y, colf(r, g, b, 0.55f * (1.0f - (float)i / N)));
+  }
+  int x, y; polar(ang, R - 1, x, y);
+  gfx->drawLine(CX, CY, x, y, col(r, g, b));
+}
+
+static void drawScope(uint16_t disc, uint16_t ring, uint16_t ringDim, int rings) {
+  gfx->fillCircle(CX, CY, R, disc);
+  for (int k = 1; k < rings; k++) gfx->drawCircle(CX, CY, R * k / rings, ringDim);
+  gfx->drawCircle(CX, CY, R, ring);
+  gfx->drawCircle(CX, CY, R - 1, ring);
+  for (int a = 0; a < 360; a += 10) {                       // Gradstriche am Rand
+    int x0, y0, x1, y1;
+    polar(a, R - (a % 30 == 0 ? 9 : 5), x0, y0);
+    polar(a, R - 1, x1, y1);
+    gfx->drawLine(x0, y0, x1, y1, a % 30 == 0 ? ring : ringDim);
+  }
+  const char *lbl[] = {"N", "O", "S", "W"};
+  for (int i = 0; i < 4; i++) {
+    int x, y; polar(i * 90, R - 20, x, y);
+    txt(x, y + 5, F_MED, ring, lbl[i], AL_C);
+  }
+}
+
+static void drawTopBar(const char *sub, uint16_t subCol, const char *countTxt, uint16_t accent) {
+  gfx->fillRect(0, 0, 480, TOP_H, C_BG);
+  txt(14, 27, F_TITLE, accent, "Sky-Radar");
+  txtFit(14, 43, F_SMALL, subCol, sub, 330);
+  if (timeValid()) {
+    time_t now = time(nullptr); struct tm lt; localtime_r(&now, &lt);
+    char b[8]; snprintf(b, sizeof b, "%02d:%02d", lt.tm_hour, lt.tm_min);
+    txt(466, 25, F_BIG, C_TXT, b, AL_R);
+  }
+  txt(466, 43, F_SMALL, accent, countTxt, AL_R);
+  gfx->drawFastHLine(0, TOP_H, 480, C_BORDER);
+}
+
+static void drawBottomBar(const char *center, bool arrows) {
+  gfx->fillRect(0, BAR_Y - 4, 480, 480 - BAR_Y + 4, C_BG);
+  if (arrows) button(8, BAR_Y, 54, 36, "<", true);
+  button(68, BAR_Y, 58, 36, "Aa", showLabels);
+  txt(240, BAR_Y + 25, F_BIG, C_TXT, center, AL_C);
+  button(354, BAR_Y, 62, 36, mode == MODE_AIR ? "SAT" : "FLUG", false);
+  if (arrows) button(420, BAR_Y, 54, 36, ">", true);
+}
+
+static void cardField(int x, int y, const char *label, const char *val, const uint8_t *f, uint16_t c, int maxW = 210) {
+  txt(x, y, F_SMALL, C_DIM, label);
+  txtFit(x, y + 18, f, c, val, maxW);
+}
+
 // ------------------------------------------------------------------ Flugzeuge
 static void drawAir() {
-  const uint16_t dim = col(0, 70, 25), grid = col(0, 110, 40);
   float sw = sweepAngle();
   int rk = RANGES_KM[rangeIdx];
   float pxPerKm = (float)R / rk;
 
-  drawSweep(sw, 40, 255, 90);
-  for (int i = 1; i <= 4; i++) gfx->drawCircle(CX, CY, R * i / 4, i == 4 ? grid : dim);
-  gfx->drawFastHLine(CX - R, CY, 2 * R, dim);
-  gfx->drawFastVLine(CX, CY - R, 2 * R, dim);
-  for (int i = 1; i <= 3; i++) {
-    char b[8]; snprintf(b, sizeof b, "%g", rk * i / 4.0f);
-    int x, y; polar(45, R * i / 4.0f, x, y);
-    text(x + 3, y - 10, 1, grid, b);
+  gfx->fillScreen(C_BG);
+  drawScope(C_DISC_AIR, C_RING, C_RING_DIM, 4);
+  drawSweepLines(sw, 70, 235, 150);
+  for (int k = 1; k <= 3; k++) {                            // Entfernungsringe beschriften
+    char b[10]; snprintf(b, sizeof b, "%g km", rk * k / 4.0f);
+    int x, y; polar(28, R * k / 4.0f, x, y);
+    txt(x + 3, y - 2, F_SMALL, C_RING_DIM, b);
   }
-  drawCompass(grid);
-  gfx->drawFastHLine(CX - 4, CY, 9, col(255, 255, 255));
-  gfx->drawFastVLine(CX, CY - 4, 9, col(255, 255, 255));
+  gfx->fillCircle(CX, CY, 3, C_TXT);
 
   uint32_t now = timeValid() ? (uint32_t)time(nullptr) : 0;
   hitN = 0;
@@ -740,186 +829,190 @@ static void drawAir() {
     hitX[i] = x; hitY[i] = y;
 
     float brg = atan2f(e, n) * RAD_TO_DEG; if (brg < 0) brg += 360;
-    float since = fmodf(sw - brg + 720.0f, 360.0f);       // Grad seit dem Sweep
-    float f = 1.0f - 0.7f * since / 360.0f;
+    float since = fmodf(sw - brg + 720.0f, 360.0f);
+    float f = 1.0f - 0.55f * since / 360.0f;               // Nachleuchten nach dem Sweep
     bool sel = selIcao[0] && strcmp(a.icao, selIcao) == 0;
     if (sel) selIdx = i;
-    uint16_t c = sel ? col(255, 255, 255) : (a.onGround ? colf(160, 160, 160, f) : colf(60, 255, 100, f));
+    uint16_t c = a.onGround ? colf(150, 160, 165, f) : colf(95, 225, 205, f);
 
     if (a.trackDeg >= 0 && !a.onGround) {
       float t = a.trackDeg;
-      int x0, y0, x1, y1, x2, y2;
-      x0 = x + lroundf(8 * sinf(t * DEG_TO_RAD));          y0 = y - lroundf(8 * cosf(t * DEG_TO_RAD));
-      x1 = x + lroundf(5 * sinf((t + 140) * DEG_TO_RAD));  y1 = y - lroundf(5 * cosf((t + 140) * DEG_TO_RAD));
-      x2 = x + lroundf(5 * sinf((t - 140) * DEG_TO_RAD));  y2 = y - lroundf(5 * cosf((t - 140) * DEG_TO_RAD));
+      int x0 = x + lroundf(8 * sinf(t * DEG_TO_RAD)),         y0 = y - lroundf(8 * cosf(t * DEG_TO_RAD));
+      int x1 = x + lroundf(6 * sinf((t + 145) * DEG_TO_RAD)), y1 = y - lroundf(6 * cosf((t + 145) * DEG_TO_RAD));
+      int x2 = x + lroundf(6 * sinf((t - 145) * DEG_TO_RAD)), y2 = y - lroundf(6 * cosf((t - 145) * DEG_TO_RAD));
       gfx->fillTriangle(x0, y0, x1, y1, x2, y2, c);
-      if (a.velMs > 0) {   // Vektor: Strecke der naechsten 60 s
+      if (a.velMs > 0) {                                    // Strecke der naechsten Minute
         float d = a.velMs * 60 / 1000.0f * pxPerKm;
-        gfx->drawLine(x, y, x + lroundf(d * sinf(t * DEG_TO_RAD)), y - lroundf(d * cosf(t * DEG_TO_RAD)), colf(60, 255, 100, f * 0.6f));
+        gfx->drawLine(x0, y0, x + lroundf(d * sinf(t * DEG_TO_RAD)), y - lroundf(d * cosf(t * DEG_TO_RAD)), colf(95, 225, 205, f * 0.45f));
       }
     } else {
       gfx->fillCircle(x, y, 3, c);
     }
-    if (sel) gfx->drawCircle(x, y, 13, col(255, 255, 255));
-
-    char l2[10];
-    if (a.onGround) strcpy(l2, "GND");
-    else if (a.altM >= 0) snprintf(l2, sizeof l2, "FL%03d", (int)lroundf(a.altM * 3.28084f / 100));
-    else l2[0] = 0;
-    char l1[20];
-    if (acInfoS[i].state == 1 && acInfoS[i].type[0]) snprintf(l1, sizeof l1, "%s %s", a.callsign, acInfoS[i].type);
-    else strlcpy(l1, a.callsign, sizeof l1);
-    text(x + 9, y - 9, 1, sel ? col(255, 255, 255) : colf(150, 255, 170, f), l1);
-    text(x + 9, y, 1, sel ? col(220, 220, 220) : colf(80, 190, 110, f), l2);
+    if (sel) { gfx->drawCircle(x, y, 12, C_YELLOW); gfx->drawCircle(x, y, 13, C_YELLOW); }
+    if (showLabels || sel) {
+      char l1[20];
+      if (acInfoS[i].state == 1 && acInfoS[i].type[0]) snprintf(l1, sizeof l1, "%s %s", a.callsign, acInfoS[i].type);
+      else strlcpy(l1, a.callsign, sizeof l1);
+      txt(x + 10, y + 4, F_SMALL, sel ? C_YELLOW : colf(95, 225, 205, f), l1);
+    }
   }
 
-  // Kopfzeile
-  char buf[64];
-  snprintf(buf, sizeof buf, "FLUGZEUGE %d", acSN);
-  text(10, 8, 2, col(60, 255, 100), buf);
-  drawClock();
-  if (stAirS[0]) text(10, 30, 1, col(255, 170, 60), stAirS);
-  else if (acSAt && now) { snprintf(buf, sizeof buf, "OpenSky vor %lu s", (unsigned long)(now - acSAt)); text(10, 30, 1, grid, buf); }
-  textRight(470, 30, 1, grid, "Kopfzeile tippen: SAT");
+  // Kopfleiste
+  char sub[80], cnt[24];
+  uint16_t subCol = C_DIM;
+  if (stAirS[0]) { strlcpy(sub, stAirS, sizeof sub); subCol = C_ORANGE; }
+  else if (acSAt && now) snprintf(sub, sizeof sub, "aktualisiert vor %lu s  \xC2\xB7  %s", (unsigned long)(now - acSAt), WiFi.localIP().toString().c_str());
+  else snprintf(sub, sizeof sub, "warte auf Daten  \xC2\xB7  %s", WiFi.localIP().toString().c_str());
+  snprintf(cnt, sizeof cnt, "%d Flugzeuge", acSN);
+  drawTopBar(sub, subCol, cnt, C_GREEN);
 
-  // Reichweite (ausgeblendet, solange ein Flugzeug ausgewaehlt ist)
-  if (selIdx < 0) {
-    snprintf(buf, sizeof buf, "%dkm", rk);
-    text(10, 368, 2, col(60, 255, 100), buf);
-    gfx->drawRoundRect(8, 392, 56, 40, 6, grid);   text(28, 401, 3, col(60, 255, 100), "-");
-    gfx->drawRoundRect(416, 392, 56, 40, 6, grid); text(436, 401, 3, col(60, 255, 100), "+");
-  }
-
-  // Infofeld des ausgewaehlten Flugzeugs
+  // Infokarte
   if (selIdx >= 0) {
     Aircraft &a = acS[selIdx];
     AcInfo &in = acInfoS[selIdx];
     float dist = sqrtf(a.eKm * a.eKm + a.nKm * a.nKm);
-    gfx->fillRect(0, 384, 480, 96, col(0, 18, 8));
-    gfx->drawFastHLine(0, 384, 480, grid);
-    text(10, 392, 2, col(255, 255, 255), a.callsign);
-    if (in.state == 1 && (in.model[0] || in.reg[0])) {
-      snprintf(buf, sizeof buf, "%s  %s", in.model, in.reg);
-      text(120, 396, 1, col(220, 220, 220), buf);
-    } else if (in.state == 0) text(120, 396, 1, col(140, 140, 140), "lade Typ...");
-    if (in.state == 1 && in.fromC[0] && in.toC[0]) {
-      snprintf(buf, sizeof buf, "%s > %s", in.fromC, in.toC);
-      text(10, 416, 2, col(60, 255, 100), buf);
-      snprintf(buf, sizeof buf, "%s > %s", in.fromN, in.toN);
-      text(120, 420, 1, col(170, 220, 180), buf);
-    } else if (in.state != 0) {
-      text(10, 420, 1, col(140, 140, 140), "Strecke unbekannt");
-    }
-    char alt[16];
-    if (a.onGround) strcpy(alt, "am Boden");
-    else if (a.altM >= 0) snprintf(alt, sizeof alt, "%d m", (int)a.altM);
-    else strcpy(alt, "? m");
-    const char *vs = a.vrate > 1 ? "steigt" : (a.vrate < -1 ? "sinkt" : "level");
-    snprintf(buf, sizeof buf, "%s  %s  %d km/h  Kurs %d", alt, vs,
-             a.velMs >= 0 ? (int)(a.velMs * 3.6f) : 0, a.trackDeg >= 0 ? (int)a.trackDeg : 0);
-    text(10, 444, 1, col(220, 220, 220), buf);
-    snprintf(buf, sizeof buf, "%.0f km entfernt  |  %s", dist, a.country);
-    text(10, 458, 1, col(170, 170, 170), buf);
-  } else {
-    snprintf(buf, sizeof buf, "Flugzeug antippen  |  Einstellungen: http://%s", WiFi.localIP().toString().c_str());
-    text(10, 452, 1, grid, buf);
+    char v[48];
+    card(8, CARD_Y, 464, BAR_Y - CARD_Y - 8);
+    txt(456, CARD_Y + 20, F_MED, C_DIM, "x", AL_R);
+    int c1 = 24, c2 = 250, y = CARD_Y + 18;
+
+    cardField(c1, y, "Callsign", a.callsign, F_BIG, C_ORANGE);
+    if (in.state == 1 && in.model[0]) snprintf(v, sizeof v, "%s", in.model);
+    else strlcpy(v, in.state == 0 ? "lade..." : "unbekannt", sizeof v);
+    cardField(c2, y, in.reg[0] ? (String("Typ  \xC2\xB7  ") + in.reg).c_str() : "Typ", v, F_MED, C_CYAN);
+    y += 38;
+
+    bool route = in.state == 1 && in.fromC[0] && in.toC[0];
+    snprintf(v, sizeof v, "%s  %s", route ? in.fromC : "-", route ? in.fromN : "");
+    cardField(c1, y, "Von", v, F_MED, C_BLUE);
+    snprintf(v, sizeof v, "%s  %s", route ? in.toC : "-", route ? in.toN : "");
+    cardField(c2, y, "Nach", v, F_MED, C_BLUE);
+    y += 38;
+
+    if (a.onGround) strcpy(v, "am Boden");
+    else if (a.altM >= 0) snprintf(v, sizeof v, "%d m  \xC2\xB7  FL%03d", (int)a.altM, (int)lroundf(a.altM * 3.28084f / 100));
+    else strcpy(v, "?");
+    cardField(c1, y, "H\xC3\xB6he", v, F_MED, C_GREEN);
+    snprintf(v, sizeof v, "%d km/h", a.velMs >= 0 ? (int)(a.velMs * 3.6f) : 0);
+    cardField(c2, y, "Geschwindigkeit", v, F_MED, C_GREEN);
+    y += 38;
+
+    const char *vs = a.vrate > 1 ? "steigt" : (a.vrate < -1 ? "sinkt" : "Reiseflug");
+    if (a.trackDeg >= 0) snprintf(v, sizeof v, "%d\xC2\xB0  \xC2\xB7  %s", (int)a.trackDeg, vs);
+    else strlcpy(v, vs, sizeof v);
+    cardField(c1, y, "Kurs", v, F_MED, C_TXT);
+    snprintf(v, sizeof v, "%.0f km  \xC2\xB7  %s", dist, a.country);
+    cardField(c2, y, "Entfernung", v, F_MED, C_TXT);
   }
+
+  char center[20]; snprintf(center, sizeof center, "%d km", rk);
+  drawBottomBar(center, true);
 }
 
 // ------------------------------------------------------------------ Satelliten
 static inline float elRad(float el) { return R * (90.0f - el) / 90.0f; }
 
 static void drawSat() {
-  const uint16_t dim = col(20, 50, 90), grid = col(50, 110, 170);
-  drawSweep(sweepAngle() * 0.5f, 60, 140, 255);
-  gfx->drawCircle(CX, CY, R, grid);
-  gfx->drawCircle(CX, CY, lroundf(elRad(30)), dim);
-  gfx->drawCircle(CX, CY, lroundf(elRad(60)), dim);
-  gfx->drawFastHLine(CX - R, CY, 2 * R, dim);
-  gfx->drawFastVLine(CX, CY - R, 2 * R, dim);
-  { int x, y; polar(45, elRad(30), x, y); text(x + 3, y - 10, 1, grid, "30");
-    polar(45, elRad(60), x, y); text(x + 3, y - 10, 1, grid, "60"); }
-  drawCompass(grid);
+  gfx->fillScreen(C_BG);
+  drawScope(C_DISC_SAT, C_RING_SAT, C_RING_SAT_DIM, 3);     // Ringe = 0, 30, 60 Grad Hoehe
+  drawSweepLines(sweepAngle() * 0.5f, 80, 170, 255);
+  { int x, y;
+    polar(28, elRad(30), x, y); txt(x + 3, y - 2, F_SMALL, C_RING_SAT_DIM, "30\xC2\xB0");
+    polar(28, elRad(60), x, y); txt(x + 3, y - 2, F_SMALL, C_RING_SAT_DIM, "60\xC2\xB0"); }
 
-  // Bahn des gewaehlten Satelliten
-  if (selNorad && pathSNorad == selNorad) {
+  if (selNorad && pathSNorad == selNorad) {                 // Bahn der naechsten 15 min
     for (int i = 1; i < pathSN; i++) {
       if (pathS[i - 1].el < 0 || pathS[i].el < 0) continue;
       int x0, y0, x1, y1;
       polar(pathS[i - 1].az, elRad(pathS[i - 1].el), x0, y0);
       polar(pathS[i].az, elRad(pathS[i].el), x1, y1);
-      gfx->drawLine(x0, y0, x1, y1, col(200, 170, 60));
+      gfx->drawLine(x0, y0, x1, y1, colf(255, 205, 60, 0.7f));
     }
   }
 
   hitN = satSN;
   int selIdx = -1;
+  bool issUp = false;
   for (int i = 0; i < satSN; i++) {
     SatView &s = satS[i];
+    if (s.norad == ISS_NORAD) issUp = true;
     int x, y; polar(s.az, elRad(s.el), x, y);
     hitX[i] = x; hitY[i] = y;
     bool sel = selNorad == s.norad;
     if (sel) selIdx = i;
-    uint16_t c = sel ? col(255, 255, 255) : (s.station ? col(255, 210, 60) : col(80, 200, 255));
+    uint16_t c = s.station ? C_YELLOW : C_BLUE;
     gfx->fillCircle(x, y, s.station ? 4 : 3, c);
-    if (sel) gfx->drawCircle(x, y, 12, col(255, 255, 255));
-    if (sel || s.station || s.el > 25) {
-      char nm[13]; strlcpy(nm, s.name, sizeof nm);
-      text(x + 7, y - 4, 1, sel ? col(255, 255, 255) : colf(150, 200, 255, s.station ? 1.0f : 0.7f), nm);
+    if (sel) { gfx->drawCircle(x, y, 12, C_YELLOW); gfx->drawCircle(x, y, 13, C_YELLOW); }
+    if (sel || (showLabels && (s.station || s.el > 25))) {
+      char nm[16]; strlcpy(nm, s.name, sizeof nm);
+      txt(x + 8, y + 4, F_SMALL, sel ? C_YELLOW : (s.station ? C_YELLOW : colf(80, 175, 255, 0.85f)), nm);
     }
   }
 
-  // Kopfzeile
-  char buf[64];
-  snprintf(buf, sizeof buf, "SATELLITEN %d", satSN);
-  text(10, 8, 2, col(80, 200, 255), buf);
-  drawClock();
-  if (stSatS[0]) text(10, 30, 1, col(255, 170, 60), stSatS);
-  else {
-    bool issUp = false;
-    for (int i = 0; i < satSN; i++) if (satS[i].norad == ISS_NORAD) issUp = true;
-    if (issUp) text(10, 30, 1, col(255, 210, 60), "ISS ist jetzt ueber dem Horizont!");
-    else if (issKnownS && issS) {
-      struct tm lt; localtime_r(&issS, &lt);
-      snprintf(buf, sizeof buf, "ISS naechster Ueberflug %02d:%02d, max %d Grad", lt.tm_hour, lt.tm_min, (int)issMaxS);
-      text(10, 30, 1, col(255, 210, 60), buf);
-    } else if (issKnownS) text(10, 30, 1, grid, "ISS: kein guter Ueberflug in 12 h");
-  }
-  textRight(470, 44, 1, grid, "tippen: FLUG");
+  // Kopfleiste mit ISS-Hinweis
+  char sub[80], cnt[24];
+  uint16_t subCol = C_DIM;
+  if (stSatS[0]) { strlcpy(sub, stSatS, sizeof sub); subCol = C_ORANGE; }
+  else if (issUp) { strlcpy(sub, "Die ISS ist jetzt \xC3\xBC" "ber dem Horizont!", sizeof sub); subCol = C_YELLOW; }
+  else if (issKnownS && issS) {
+    struct tm lt; localtime_r(&issS, &lt);
+    snprintf(sub, sizeof sub, "ISS: n\xC3\xA4" "chster \xC3\x9C" "berflug %02d:%02d, max. %d\xC2\xB0", lt.tm_hour, lt.tm_min, (int)issMaxS);
+    subCol = C_YELLOW;
+  } else if (issKnownS) strlcpy(sub, "ISS: kein guter \xC3\x9C" "berflug in den n\xC3\xA4" "chsten 12 h", sizeof sub);
+  else strlcpy(sub, "berechne Bahnen...", sizeof sub);
+  snprintf(cnt, sizeof cnt, "%d Satelliten", satSN);
+  drawTopBar(sub, subCol, cnt, C_BLUE);
 
-  // Fusszeile
   if (selIdx >= 0) {
     SatView &s = satS[selIdx];
-    char nm[19]; strlcpy(nm, s.name, sizeof nm);
-    text(10, 446, 2, col(255, 255, 255), nm);
-    snprintf(buf, sizeof buf, "Azimut %d  Hoehe %d Grad  %d km", (int)s.az, (int)s.el, (int)s.distKm);
-    text(10, 466, 1, col(220, 220, 220), buf);
-  } else if (tleAtS) {
-    time_t t = tleAtS; struct tm lt; localtime_r(&t, &lt);
-    snprintf(buf, sizeof buf, "Satellit antippen  |  Bahndaten von %02d:%02d", lt.tm_hour, lt.tm_min);
-    text(10, 452, 1, grid, buf);
+    char v[40];
+    int top = BAR_Y - 8 - 86;
+    card(8, top, 464, 86);
+    txt(456, top + 20, F_MED, C_DIM, "x", AL_R);
+    cardField(24, top + 18, s.station ? "Raumstation" : "Satellit", s.name, F_BIG, C_ORANGE, 300);
+    snprintf(v, sizeof v, "%u", (unsigned)s.norad);
+    cardField(340, top + 18, "NORAD", v, F_MED, C_DIM, 110);
+    snprintf(v, sizeof v, "%d\xC2\xB0", (int)s.az);
+    cardField(24, top + 56, "Azimut", v, F_MED, C_BLUE);
+    snprintf(v, sizeof v, "%d\xC2\xB0", (int)s.el);
+    cardField(170, top + 56, "H\xC3\xB6he \xC3\xBC" "ber Horizont", v, F_MED, C_GREEN);
+    snprintf(v, sizeof v, "%d km", (int)s.distKm);
+    cardField(340, top + 56, "Entfernung", v, F_MED, C_TXT, 120);
   }
+
+  drawBottomBar("Himmel", false);
 }
 
 // ------------------------------------------------------------------ Touch-Logik
+static void clearSelection() {
+  selIcao[0] = 0; selNorad = 0; wantPathNorad = 0;
+  xSemaphoreTake(mtx, portMAX_DELAY); wantInfoIcao[0] = 0; xSemaphoreGive(mtx);
+}
+
 static void onTap(int x, int y) {
-  if (y < 52) {                                   // Kopfzeile: Modus wechseln
+  if (y < TOP_H) {                                          // Kopfleiste: Modus wechseln
     mode = mode == MODE_AIR ? MODE_SAT : MODE_AIR;
-    selIcao[0] = 0; selNorad = 0; wantPathNorad = 0;
-    xSemaphoreTake(mtx, portMAX_DELAY); wantInfoIcao[0] = 0; xSemaphoreGive(mtx);
+    clearSelection();
     return;
   }
-  if (mode == MODE_AIR && selIcao[0] && y > 384) {   // Tipp ins Infofeld schliesst es
-    selIcao[0] = 0;
-    xSemaphoreTake(mtx, portMAX_DELAY); wantInfoIcao[0] = 0; xSemaphoreGive(mtx);
-    return;
-  }
-  if (mode == MODE_AIR && !selIcao[0] && y > 380 && y < 440) {
-    if (x < 80 && rangeIdx > 0) { rangeIdx = rangeIdx - 1; rangeChanged = true; return; }
-    if (x > 400 && rangeIdx < (int)(sizeof(RANGES_KM) / sizeof(RANGES_KM[0])) - 1) {
-      rangeIdx = rangeIdx + 1; rangeChanged = true; return;
+  if (y >= BAR_Y - 6) {                                     // Bedienleiste
+    if (x >= 64 && x < 130) {
+      showLabels = !showLabels;
+      Preferences p; p.begin("radar", false); p.putBool("labels", showLabels); p.end();
+    } else if (x >= 348 && x < 418) {
+      mode = mode == MODE_AIR ? MODE_SAT : MODE_AIR;
+      clearSelection();
+    } else if (mode == MODE_AIR && x < 64 && rangeIdx > 0) {
+      rangeIdx = rangeIdx - 1; rangeChanged = true;
+    } else if (mode == MODE_AIR && x >= 418 && rangeIdx < (int)(sizeof(RANGES_KM) / sizeof(RANGES_KM[0])) - 1) {
+      rangeIdx = rangeIdx + 1; rangeChanged = true;
     }
+    return;
   }
+  // Tipp auf die Infokarte schliesst sie
+  if (mode == MODE_AIR && selIcao[0] && y >= CARD_Y) { clearSelection(); return; }
+  if (mode == MODE_SAT && selNorad && y >= BAR_Y - 8 - 86) { clearSelection(); return; }
+
   int best = -1; long bestD = 30L * 30L;
   for (int i = 0; i < hitN; i++) {
     long dx = hitX[i] - x, dy = hitY[i] - y, d = dx * dx + dy * dy;
@@ -1071,28 +1164,28 @@ static void startPortal() {
 }
 
 static void drawSetupScreen(const char *problem) {
-  const uint16_t g = col(60, 255, 100), w = col(230, 230, 230), d = col(150, 170, 160);
-  gfx->fillScreen(0x0000);
-  text(30, 40, 3, g, "SKY-RADAR");
-  text(30, 76, 2, d, "Einrichtung");
-  int y = 130;
-  if (problem && problem[0]) { text(30, y, 1, col(255, 170, 60), problem); y += 24; }
-  text(30, y, 2, w, "1. Mit dem Handy ins WLAN:"); y += 28;
-  text(54, y, 2, g, SETUP_AP_NAME); y += 44;
-  text(30, y, 2, w, "2. Die Einstellungsseite"); y += 24;
-  text(54, y, 2, w, "oeffnet sich. Falls nicht:"); y += 28;
-  text(54, y, 2, g, "http://192.168.4.1"); y += 44;
-  text(30, y, 2, w, "3. WLAN, Standort und"); y += 24;
-  text(54, y, 2, w, "OpenSky eintragen,"); y += 24;
-  text(54, y, 2, w, "Speichern tippen."); y += 24;
+  gfx->fillScreen(C_BG);
+  txt(28, 58, F_TITLE, C_GREEN, "Sky-Radar");
+  txt(28, 84, F_TXT, C_DIM, "Einrichtung");
+  int y = 122;
+  if (problem && problem[0]) { txtFit(28, y, F_SMALL, C_ORANGE, problem, 424); y += 26; }
+  card(20, y, 440, 290);
+  y += 36;
+  txt(40, y, F_BIG, C_TXT, "1.  Mit dem Handy ins WLAN"); y += 30;
+  txt(70, y, F_BIG, C_GREEN, SETUP_AP_NAME); y += 46;
+  txt(40, y, F_BIG, C_TXT, "2.  Die Einstellungsseite \xC3\xB6" "ffnet"); y += 26;
+  txt(70, y, F_TXT, C_DIM, "sich von selbst. Falls nicht:"); y += 28;
+  txt(70, y, F_BIG, C_BLUE, "http://192.168.4.1"); y += 46;
+  txt(40, y, F_BIG, C_TXT, "3.  WLAN, Standort und OpenSky"); y += 26;
+  txt(70, y, F_TXT, C_DIM, "eintragen und speichern.");
   gfx->flush();
 }
 
 // ================================================================== Setup / Loop
 static void splash(const char *line) {
-  gfx->fillScreen(0x0000);
-  text(150, 200, 3, col(60, 255, 100), "SKY-RADAR");
-  text(240 - strlen(line) * 6, 250, 2, col(180, 180, 180), line);
+  gfx->fillScreen(C_BG);
+  txt(240, 220, F_TITLE, C_GREEN, "Sky-Radar", AL_C);
+  txt(240, 256, F_TXT, C_DIM, line, AL_C);
   gfx->flush();
 }
 
@@ -1101,10 +1194,13 @@ void setup() {
   pinMode(PIN_BL, OUTPUT);
   digitalWrite(PIN_BL, HIGH);
   if (!gfx->begin()) Serial.println("Display-Init fehlgeschlagen (PSRAM?)");
+  gfx->setUTF8Print(true);
+  initColors();
   mtx = xSemaphoreCreateMutex();
   infoCache = (AcInfo *)heap_caps_calloc(MAX_INFO, sizeof(AcInfo), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!touchBegin()) Serial.println("GT911 nicht gefunden");
   loadSettings();
+  { Preferences p; p.begin("radar", true); showLabels = p.getBool("labels", true); p.end(); }
 
   web.on("/", HTTP_GET, handleRoot);
   web.on("/save", HTTP_POST, handleSave);
@@ -1150,7 +1246,6 @@ void loop() {
   if (millis() - lastFrame < 80) { delay(2); return; }   // ca. 12 fps, entlastet den PSRAM
   lastFrame = millis();
   snapshot();
-  gfx->fillScreen(0x0000);
   if (mode == MODE_AIR) drawAir(); else drawSat();
   gfx->flush();
 }
