@@ -123,7 +123,10 @@ static SatView satNet[MAX_SATS]; static int satNetN = 0;
 static PathPt pathNet[MAX_PATH]; static int pathNetN = 0; static uint32_t pathNetNorad = 0;
 static uint32_t acFetchedAt = 0;          // Unixzeit der letzten erfolgreichen Abfrage
 static uint32_t tleLoadedAt = 0;
-static time_t issStart = 0, issEnd = 0; static float issMaxEl = 0; static bool issKnown = false;
+// naechster ISS-Ueberflug (>= ISS_MIN_EL) und naechster SICHTBARER Ueberflug (dunkel + ISS beleuchtet)
+struct IssPass { time_t start, end; float maxEl, startAz; bool visible; };
+static IssPass issNext = {}, issVisNext = {};
+static bool issKnown = false;
 static char statusAir[60] = "warte auf WLAN...";
 static char statusSat[60] = "warte auf Uhrzeit...";
 // Wuensche der Oberflaeche an den Netz-Task
@@ -559,28 +562,66 @@ static void computePath(uint32_t norad) {
   xSemaphoreGive(mtx);
 }
 
-// Naechster ISS-Ueberflug (grob, 30-s-Raster, bis 12 h voraus)
+// ---- Sonnenstand und Erdschatten (genau genug fuer Sichtbarkeit)
+static void geoVec(double latDeg, double lonDeg, double r, double v[3]) {
+  double la = latDeg * DEG_TO_RAD, lo = lonDeg * DEG_TO_RAD;
+  v[0] = r * cos(la) * cos(lo); v[1] = r * cos(la) * sin(lo); v[2] = r * sin(la);
+}
+static void sunVec(time_t t, double s[3]) {          // Einheitsvektor zur Sonne, erdfest
+  double n = t / 86400.0 + 2440587.5 - 2451545.0;
+  double L = fmod(280.460 + 0.9856474 * n, 360.0);
+  double g = fmod(357.528 + 0.9856003 * n, 360.0) * DEG_TO_RAD;
+  double lam = (L + 1.915 * sin(g) + 0.020 * sin(2 * g)) * DEG_TO_RAD;
+  double eps = (23.439 - 0.0000004 * n) * DEG_TO_RAD;
+  double ra = atan2(cos(eps) * sin(lam), cos(lam));
+  double dec = asin(sin(eps) * sin(lam));
+  double gmst = fmod(280.46061837 + 360.98564736629 * n, 360.0) * DEG_TO_RAD;
+  double lon = ra - gmst;
+  s[0] = cos(dec) * cos(lon); s[1] = cos(dec) * sin(lon); s[2] = sin(dec);
+}
+static double sunAltDeg(time_t t) {
+  double s[3], o[3];
+  sunVec(t, s); geoVec(HOME_LAT, HOME_LON, 1.0, o);
+  return asin(s[0] * o[0] + s[1] * o[1] + s[2] * o[2]) * RAD_TO_DEG;
+}
+static bool satSunlit(Sgp4 *sg, time_t t) {
+  const double RE = 6371.0;
+  double s[3], r[3];
+  sunVec(t, s); geoVec(sg->satLat, sg->satLon, RE + sg->satAlt, r);
+  double p = r[0] * s[0] + r[1] * s[1] + r[2] * s[2];
+  if (p > 0) return true;                            // Tagseite
+  double d2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2] - p * p;
+  return d2 > RE * RE;                               // ausserhalb des Schattenzylinders
+}
+
+// Naechste ISS-Ueberfluege suchen (1-min-Raster, bis 48 h voraus)
 static void computeIssPass() {
   SatSlot *s = findSlot(ISS_NORAD);
-  time_t st = 0, en = 0; float mx = -90; bool in = false, found = false;
+  IssPass any = {}, vis = {};
+  bool haveA = false, haveV = false;
   if (s) {
     time_t now = time(nullptr);
-    for (time_t t = now; t < now + 12 * 3600; t += 30) {
+    bool in = false, v = false; time_t st = 0; float mx = -90, az0 = 0;
+    for (time_t t = now - 900; t < now + 48 * 3600 && !haveV; t += 60) {
       s->sgp->findsat((unsigned long)t);
       float el = s->sgp->satEl;
       if (el >= 0) {
-        if (!in) { in = true; st = t; mx = -90; }
+        if (!in) { in = true; st = t; mx = -90; az0 = s->sgp->satAz; v = false; }
         if (el > mx) mx = el;
+        if (!v && el >= ISS_MIN_EL && sunAltDeg(t) < -6.0 && satSunlit(s->sgp, t)) v = true;
       } else if (in) {
-        if (mx >= ISS_MIN_EL) { en = t; found = true; break; }
         in = false;
+        if (t < now || mx < ISS_MIN_EL) continue;      // vorbei oder zu flach
+        IssPass p = {st, t, mx, az0, v};
+        if (!haveA) { any = p; haveA = true; }
+        if (v) { vis = p; haveV = true; }
       }
     }
   }
   xSemaphoreTake(mtx, portMAX_DELAY);
   issKnown = true;
-  if (found) { issStart = st; issEnd = en; issMaxEl = mx; }
-  else { issStart = 0; issEnd = 0; issMaxEl = 0; }
+  issNext = any;
+  issVisNext = vis;
   xSemaphoreGive(mtx);
 }
 
@@ -625,7 +666,13 @@ static void netTask(void *) {
         if (want != pathFor || (want && millis() - lastPathMs > 30000)) {
           computePath(want); pathFor = want; lastPathMs = millis();
         }
-        if (!issKnown || (issEnd && time(nullptr) > issEnd)) computeIssPass();
+        static uint32_t lastIssMs = 0;
+        time_t tn = time(nullptr);
+        if (!issKnown || (issNext.end && tn > issNext.end) || (issVisNext.end && tn > issVisNext.end) ||
+            millis() - lastIssMs > 3600000UL) {
+          computeIssPass();
+          lastIssMs = millis();
+        }
       }
     }
     vTaskDelay(pdMS_TO_TICKS(100));
@@ -643,7 +690,7 @@ static Aircraft acS[MAX_AC]; static int acSN = 0; static uint32_t acSAt = 0;
 static AcInfo acInfoS[MAX_AC];   // Typ/Strecke passend zu acS (state 0 = noch unbekannt)
 static SatView satS[MAX_SATS]; static int satSN = 0;
 static PathPt pathS[MAX_PATH]; static int pathSN = 0; static uint32_t pathSNorad = 0;
-static time_t issS = 0; static float issMaxS = 0; static bool issKnownS = false;
+static IssPass issNextS = {}, issVisS = {}; static bool issKnownS = false;
 static uint32_t tleAtS = 0;
 static char stAirS[60], stSatS[60];
 // Bildschirmpositionen fuer Touch-Treffer
@@ -659,7 +706,7 @@ static void snapshot() {
   }
   memcpy(satS, satNet, satNetN * sizeof(SatView)); satSN = satNetN;
   memcpy(pathS, pathNet, pathNetN * sizeof(PathPt)); pathSN = pathNetN; pathSNorad = pathNetNorad;
-  issS = issStart; issMaxS = issMaxEl; issKnownS = issKnown;
+  issNextS = issNext; issVisS = issVisNext; issKnownS = issKnown;
   tleAtS = tleLoadedAt;
   strlcpy(stAirS, statusAir, sizeof stAirS);
   strlcpy(stSatS, statusSat, sizeof stSatS);
@@ -767,6 +814,21 @@ static void drawScope(uint16_t disc, uint16_t ring, uint16_t ringDim, int rings)
   }
 }
 
+static const char *compass16(float az) {
+  static const char *d[] = {"N", "NNO", "NO", "ONO", "O", "OSO", "SO", "SSO", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"};
+  int i = (int)lroundf(fmodf(az + 360.0f, 360.0f) / 22.5f) % 16;
+  return d[i];
+}
+// "heute 18:42", "morgen 05:10" oder "Fr 21:03"
+static void dayTime(time_t t, char *out, size_t n) {
+  static const char *wd[] = {"So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"};
+  time_t now = time(nullptr);
+  struct tm a, b; localtime_r(&t, &a); localtime_r(&now, &b);
+  int dd = (a.tm_year - b.tm_year) * 400 + (a.tm_yday - b.tm_yday);
+  const char *d = dd == 0 ? "heute" : (dd == 1 ? "morgen" : wd[a.tm_wday]);
+  snprintf(out, n, "%s %02d:%02d", d, a.tm_hour, a.tm_min);
+}
+
 static void drawTopBar(const char *sub, uint16_t subCol, const char *countTxt, uint16_t accent) {
   gfx->fillRect(0, 0, 480, TOP_H, C_BG);
   txt(14, 27, F_TITLE, accent, "Sky-Radar");
@@ -795,6 +857,31 @@ static void cardField(int x, int y, const char *label, const char *val, const ui
 }
 
 // ------------------------------------------------------------------ Flugzeuge
+// Flugzeug-Silhouette: Punkte in Einheiten, Nase zeigt nach +y (vorn)
+static void drawPlane(int cx, int cy, float headingDeg, float scale, uint16_t c) {
+  float t = headingDeg * DEG_TO_RAD, ct = cosf(t), st = sinf(t);
+  auto P = [&](float lx, float ly, int &sx, int &sy) {   // lokal -> Bildschirm
+    lx *= scale; ly *= scale;
+    sx = cx + lroundf(lx * ct + ly * st);
+    sy = cy + lroundf(lx * st - ly * ct);
+  };
+  auto quad = [&](float ax, float ay, float bx, float by, float cx2, float cy2, float dx, float dy) {
+    int x0, y0, x1, y1, x2, y2, x3, y3;
+    P(ax, ay, x0, y0); P(bx, by, x1, y1); P(cx2, cy2, x2, y2); P(dx, dy, x3, y3);
+    gfx->fillTriangle(x0, y0, x1, y1, x2, y2, c);
+    gfx->fillTriangle(x0, y0, x2, y2, x3, y3, c);
+  };
+  // Rumpf
+  quad(-1.4f, 6.0f, 1.4f, 6.0f, 1.1f, -7.0f, -1.1f, -7.0f);
+  { int x0, y0, x1, y1, x2, y2; P(0, 9.5f, x0, y0); P(1.4f, 6.0f, x1, y1); P(-1.4f, 6.0f, x2, y2); gfx->fillTriangle(x0, y0, x1, y1, x2, y2, c); }
+  // Tragflaechen (leicht gepfeilt)
+  quad(1.0f, 3.2f, 9.5f, -1.2f, 9.5f, -2.8f, 1.0f, -0.4f);
+  quad(-1.0f, 3.2f, -9.5f, -1.2f, -9.5f, -2.8f, -1.0f, -0.4f);
+  // Hoehenleitwerk
+  quad(0.8f, -5.2f, 4.2f, -7.8f, 4.2f, -9.0f, 0.8f, -7.4f);
+  quad(-0.8f, -5.2f, -4.2f, -7.8f, -4.2f, -9.0f, -0.8f, -7.4f);
+}
+
 static void drawAir() {
   float sw = sweepAngle();
   int rk = RANGES_KM[rangeIdx];
@@ -837,23 +924,20 @@ static void drawAir() {
 
     if (a.trackDeg >= 0 && !a.onGround) {
       float t = a.trackDeg;
-      int x0 = x + lroundf(8 * sinf(t * DEG_TO_RAD)),         y0 = y - lroundf(8 * cosf(t * DEG_TO_RAD));
-      int x1 = x + lroundf(6 * sinf((t + 145) * DEG_TO_RAD)), y1 = y - lroundf(6 * cosf((t + 145) * DEG_TO_RAD));
-      int x2 = x + lroundf(6 * sinf((t - 145) * DEG_TO_RAD)), y2 = y - lroundf(6 * cosf((t - 145) * DEG_TO_RAD));
-      gfx->fillTriangle(x0, y0, x1, y1, x2, y2, c);
       if (a.velMs > 0) {                                    // Strecke der naechsten Minute
         float d = a.velMs * 60 / 1000.0f * pxPerKm;
-        gfx->drawLine(x0, y0, x + lroundf(d * sinf(t * DEG_TO_RAD)), y - lroundf(d * cosf(t * DEG_TO_RAD)), colf(95, 225, 205, f * 0.45f));
+        gfx->drawLine(x, y, x + lroundf(d * sinf(t * DEG_TO_RAD)), y - lroundf(d * cosf(t * DEG_TO_RAD)), colf(95, 225, 205, f * 0.35f));
       }
+      drawPlane(x, y, t, sel ? 1.25f : 1.0f, sel ? C_YELLOW : c);
     } else {
       gfx->fillCircle(x, y, 3, c);
     }
-    if (sel) { gfx->drawCircle(x, y, 12, C_YELLOW); gfx->drawCircle(x, y, 13, C_YELLOW); }
+    if (sel) { gfx->drawCircle(x, y, 16, C_YELLOW); gfx->drawCircle(x, y, 17, C_YELLOW); }
     if (showLabels || sel) {
       char l1[20];
       if (acInfoS[i].state == 1 && acInfoS[i].type[0]) snprintf(l1, sizeof l1, "%s %s", a.callsign, acInfoS[i].type);
       else strlcpy(l1, a.callsign, sizeof l1);
-      txt(x + 10, y + 4, F_SMALL, sel ? C_YELLOW : colf(95, 225, 205, f), l1);
+      txt(x + 13, y + 4, F_SMALL, sel ? C_YELLOW : colf(95, 225, 205, f), l1);
     }
   }
 
@@ -952,13 +1036,20 @@ static void drawSat() {
   // Kopfleiste mit ISS-Hinweis
   char sub[80], cnt[24];
   uint16_t subCol = C_DIM;
+  time_t tnow = time(nullptr);
   if (stSatS[0]) { strlcpy(sub, stSatS, sizeof sub); subCol = C_ORANGE; }
-  else if (issUp) { strlcpy(sub, "Die ISS ist jetzt \xC3\xBC" "ber dem Horizont!", sizeof sub); subCol = C_YELLOW; }
-  else if (issKnownS && issS) {
-    struct tm lt; localtime_r(&issS, &lt);
-    snprintf(sub, sizeof sub, "ISS: n\xC3\xA4" "chster \xC3\x9C" "berflug %02d:%02d, max. %d\xC2\xB0", lt.tm_hour, lt.tm_min, (int)issMaxS);
+  else if (issUp) {
+    bool vis = issVisS.start && tnow >= issVisS.start - 60 && tnow <= issVisS.end;
+    strlcpy(sub, vis ? "Die ISS ist jetzt sichtbar - Antippen zeigt die Bahn!" : "Die ISS ist jetzt \xC3\xBC" "ber dem Horizont (nicht sichtbar)", sizeof sub);
     subCol = C_YELLOW;
-  } else if (issKnownS) strlcpy(sub, "ISS: kein guter \xC3\x9C" "berflug in den n\xC3\xA4" "chsten 12 h", sizeof sub);
+  } else if (issVisS.start) {
+    char when[20]; dayTime(issVisS.start, when, sizeof when);
+    snprintf(sub, sizeof sub, "ISS sichtbar: %s \xC2\xB7 aus %s \xC2\xB7 max. %d\xC2\xB0", when, compass16(issVisS.startAz), (int)issVisS.maxEl);
+    subCol = C_YELLOW;
+  } else if (issNextS.start) {
+    char when[20]; dayTime(issNextS.start, when, sizeof when);
+    snprintf(sub, sizeof sub, "ISS: %s, max. %d\xC2\xB0 (zu hell, nicht sichtbar)", when, (int)issNextS.maxEl);
+  } else if (issKnownS) strlcpy(sub, "ISS: kein \xC3\x9C" "berflug in den n\xC3\xA4" "chsten 48 h", sizeof sub);
   else strlcpy(sub, "berechne Bahnen...", sizeof sub);
   snprintf(cnt, sizeof cnt, "%d Satelliten", satSN);
   drawTopBar(sub, subCol, cnt, C_BLUE);
