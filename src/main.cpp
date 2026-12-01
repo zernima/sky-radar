@@ -696,15 +696,43 @@ static bool fetchRain() {
   int code = http.GET();
   if (code != 200) { http.end(); setStatus(statusRain, "Regenradar: Fehler %d", code); return false; }
 
+  // Antwort komplett in den PSRAM laden (robuster als direkt aus dem Stream zu parsen)
+  const size_t CAP = 1536 * 1024;
+  char *body = (char *)heap_caps_malloc(CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!body) { http.end(); setStatus(statusRain, "Regenradar: zu wenig Speicher"); return false; }
+  WiFiClient *st = http.getStreamPtr();
+  int len = http.getSize();                          // -1, wenn unbekannt
+  size_t got = 0;
+  uint32_t last = millis();
+  while (got < CAP - 1) {
+    int a = st->available();
+    if (a > 0) {
+      int r = st->read((uint8_t *)body + got, min((size_t)a, CAP - 1 - got));
+      if (r > 0) { got += r; last = millis(); }
+      if (len > 0 && got >= (size_t)len) break;
+    } else {
+      if (!st->connected()) break;
+      if (millis() - last > 20000) break;            // 20 s ohne Daten -> abbrechen
+      vTaskDelay(pdMS_TO_TICKS(5));
+    }
+  }
+  body[got] = 0;
+  http.end();
+  if (len > 0 && got < (size_t)len) {
+    heap_caps_free(body);
+    setStatus(statusRain, "Regenradar: Download abgebrochen (%u/%d B)", (unsigned)got, len);
+    return false;
+  }
+
   JsonDocument filter;
   filter["radar"][0]["timestamp"] = true;
   filter["radar"][0]["precipitation_5"] = true;
   filter["latlon_position"] = true;
   filter["bbox"] = true;
   JsonDocument doc(&psAlloc);
-  DeserializationError e = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
-  http.end();
-  if (e) { setStatus(statusRain, "Regenradar: %s", e.c_str()); return false; }
+  DeserializationError e = deserializeJson(doc, (const char *)body, got, DeserializationOption::Filter(filter));  // const = Texte werden kopiert
+  heap_caps_free(body);
+  if (e) { setStatus(statusRain, "Regenradar: %s (%u B)", e.c_str(), (unsigned)got); return false; }
 
   int back;
   xSemaphoreTake(mtx, portMAX_DELAY); back = 1 - rainFront; xSemaphoreGive(mtx);
