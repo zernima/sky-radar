@@ -848,7 +848,7 @@ static void startPortal() {
 
 static void drawSetupScreen(const char *problem) {
   const uint16_t g = col(60, 255, 100), w = col(230, 230, 230), d = col(150, 170, 160);
-  gfx->fillScreen(BLACK);
+  gfx->fillScreen(0x0000);
   text(30, 40, 3, g, "SKY-RADAR");
   text(30, 76, 2, d, "Einrichtung");
   int y = 130;
@@ -866,7 +866,7 @@ static void drawSetupScreen(const char *problem) {
 
 // ================================================================== Setup / Loop
 static void splash(const char *line) {
-  gfx->fillScreen(BLACK);
+  gfx->fillScreen(0x0000);
   text(150, 200, 3, col(60, 255, 100), "SKY-RADAR");
   text(240 - strlen(line) * 6, 250, 2, col(180, 180, 180), line);
   gfx->flush();
@@ -925,7 +925,7 @@ void loop() {
   if (millis() - lastFrame < 50) { delay(2); return; }   // ca. 20 fps
   lastFrame = millis();
   snapshot();
-  gfx->fillScreen(BLACK);
+  gfx->fillScreen(0x0000);
   if (mode == MODE_AIR) drawAir(); else drawSat();
   gfx->flush();
 }
