@@ -35,6 +35,13 @@ jobs:
       - name: Firmware bauen
         run: pio run -e esp32-4848s040
 
+      - name: Diagnose miniz
+        if: always()
+        run: |
+          find ~/.platformio -iname "*miniz*" | head -20
+          grep -rl "tinfl_decompress_mem_to_mem" ~/.platformio/packages --include=*.h | head -10
+          grep -rh "tinfl_decompress_mem_to_mem" ~/.platformio/packages --include=*.ld | head -5
+
       - name: Einzelteile fuer die Installationsseite kopieren
         run: |
           B=.pio/build/esp32-4848s040
