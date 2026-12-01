@@ -35,14 +35,14 @@ jobs:
       - name: Firmware bauen
         run: pio run -e esp32-4848s040
 
-      - name: Gesamt-Image (Bootloader + Partitionen + App) erstellen
+      - name: Einzelteile fuer die Installationsseite kopieren
         run: |
           B=.pio/build/esp32-4848s040
           BOOT_APP0=$(find ~/.platformio/packages -name boot_app0.bin | head -n 1)
-          echo "boot_app0: $BOOT_APP0"
-          python -m esptool --chip esp32s3 merge_bin -o web/sky-radar.bin \
-            --flash_mode keep --flash_freq keep --flash_size keep \
-            0x0 $B/bootloader.bin 0x8000 $B/partitions.bin 0xe000 "$BOOT_APP0" 0x10000 $B/firmware.bin
+          cp $B/bootloader.bin web/bootloader.bin
+          cp $B/partitions.bin web/partitions.bin
+          cp "$BOOT_APP0" web/boot_app0.bin
+          cp $B/firmware.bin web/firmware.bin
           ls -la web
 
       - uses: actions/upload-pages-artifact@v3
