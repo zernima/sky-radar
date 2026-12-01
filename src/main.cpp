@@ -633,7 +633,7 @@ static void computeIssPass() {
 #define RAIN_MAX_SIDE   250
 #define RAIN_MAX_PX     (RAIN_MAX_SIDE * RAIN_MAX_SIDE)
 #define RAIN_B64_MAX    (RAIN_MAX_PX * 2 + 1024)
-#define RAIN_REQ_DIST_M 230000          // Kantenlaenge des angefragten Ausschnitts
+#define RAIN_REQ_DIST_M 115000          // Radius des Ausschnitts (ergibt ca. 231 x 231 km)
 
 struct RainMeta {
   int w, h, n, nowIdx;
